@@ -7,6 +7,43 @@ use crate::history_cell::ForkedThreadHistoryCell;
 use crate::style::accent_color;
 
 impl ChatWidget {
+    /// Voice transcripts, renames and goals can save a thread without a live turn.
+    pub(crate) fn has_persistable_activity(&self) -> bool {
+        self.is_agent_turn_running()
+            || self.last_turn_id().is_some()
+            || self.may_receive_realtime_transcripts()
+            || self.thread_name.is_some()
+            || self.current_goal_status.is_some()
+    }
+
+    /// A parked widget continues the session it originally received. Read-only
+    /// snapshots need reattachment, and voice uses its own background owner.
+    pub(crate) fn has_retainable_thread(&self, thread_id: ThreadId) -> bool {
+        self.thread_id == Some(thread_id)
+            && self.bottom_pane.thread_view_id() == self.view_id()
+            && !self.has_undispatched_input()
+            && self.thread_settings_confirmed
+            && !self.read_only_history
+            && !self.is_read_only_view()
+            && !self.has_provider_error()
+            && !self.thread_stream_disconnected
+            && !self.has_realtime_handoff()
+    }
+
+    /// Reconcile this task with retained account state before sending its initial or queued prompt.
+    pub(crate) fn schedule_backend_banner_fallback(&mut self, thread_id: ThreadId) -> bool {
+        if !self.should_prefetch_rate_limits()
+            || (self.current_model() != crate::model_catalog::LUNA_RESERVE_MODEL
+                && self.backend_banner_fallback().is_none())
+        {
+            return false;
+        }
+        self.hold_rate_limit_recovery();
+        self.app_event_tx
+            .send(AppEvent::ApplyBackendBannerFallback { thread_id });
+        true
+    }
+
     pub(crate) fn accept_startup_approval_policy(
         &mut self,
         app_policy: &mut Constrained<codex_protocol::protocol::AskForApproval>,
@@ -65,6 +102,10 @@ impl ChatWidget {
         }
     }
 
+    pub(crate) fn custom_statusline_enabled(&self) -> bool {
+        self.statusline_feature_enabled
+    }
+
     fn on_session_configured_with_display_and_fork_parent_title(
         &mut self,
         session: ThreadSessionState,
@@ -93,9 +134,13 @@ impl ChatWidget {
         if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
             self.dismiss_stale_model_picker();
         }
-        let connector_scope_changed = previous_thread_id != Some(session.thread_id)
-            || self.config.cwd.as_path() != session.cwd.as_path();
+        let cwd_changed = self.current_cwd != session.cwd;
+        let connector_scope_changed = previous_thread_id != Some(session.thread_id) || cwd_changed;
         self.thread_id = Some(session.thread_id);
+        self.read_only_history = session.read_only_history;
+        self.thread_settings_confirmed = session.thread_settings_confirmed;
+        self.confirmed_permissions = session.confirmed_permissions.clone();
+        self.sync_context_window_visibility();
         self.daybreak_enabled = self.config.features.enabled(Feature::CliDaybreak)
             && session.daybreak_enabled
             && !matches!(display, SessionConfiguredDisplay::SideConversation);
@@ -115,8 +160,10 @@ impl ChatWidget {
             .set_voice_command_enabled(self.realtime_conversation_available_for_thread);
         self.bottom_pane
             .set_queue_submissions(/*queue_submissions*/ false);
+        self.set_model_provider(&session.model_provider_id);
         if previous_thread_id != self.thread_id {
-            if (previous_thread_id.is_some() || self.config.cwd != session.cwd)
+            if self.model_popup_request_id.is_none()
+                && (previous_thread_id.is_some() || cwd_changed)
                 && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
             {
                 self.refresh_account_scoped_models();
@@ -125,6 +172,7 @@ impl ChatWidget {
             self.automatic_model_switch_state =
                 backend_banners::AutomaticModelSwitchState::default();
             self.review.recent_auto_review_denials = RecentAutoReviewDenials::default();
+            self.dismiss_status_view();
             self.clear_thread_usage_state();
         }
         let has_turn_history =
@@ -139,9 +187,12 @@ impl ChatWidget {
         self.update_collaboration_mode_indicator();
         self.forked_from = session.forked_from_id;
         self.current_rollout_path = session.rollout_path.clone();
-        self.current_cwd = Some(session.cwd.to_path_buf());
-        self.config.cwd = session.cwd.clone();
-        self.config.model_provider_id = session.model_provider_id.clone();
+        self.default_environment_cwd
+            .clone_from(&session.default_environment_cwd);
+        self.current_cwd = session.cwd.clone();
+        if let Ok(native_cwd) = session.cwd.to_abs_path() {
+            self.config.cwd = native_cwd;
+        }
         if previous_thread_id.is_none()
             && let Some(event) = crate::app::provider::refresh_list_if_present(self)
         {
@@ -151,11 +202,12 @@ impl ChatWidget {
         if connector_scope_changed {
             self.invalidate_connector_scope();
         }
-        let runtime_workspace_roots = session.runtime_workspace_roots.clone();
-        self.config.workspace_roots = runtime_workspace_roots.clone();
-        self.config
-            .permissions
-            .set_workspace_roots(runtime_workspace_roots);
+        self.current_workspace_roots
+            .clone_from(&session.runtime_workspace_roots);
+        crate::session_state::sync_local_workspace_roots(
+            &mut self.config,
+            &self.current_workspace_roots,
+        );
         self.config.service_tier = session.service_tier.clone();
         self.effective_service_tier = session.service_tier.clone();
         if let Err(err) = self
@@ -169,7 +221,10 @@ impl ChatWidget {
                 Constrained::allow_only(session.approval_policy.to_core());
         }
         let permission_snapshot = PermissionProfileSnapshot::from_session_snapshot(
-            session.permission_profile.clone(),
+            crate::session_state::display_profile_for_roots(
+                session.permission_profile.clone(),
+                &session.runtime_workspace_roots,
+            ),
             session.active_permission_profile.clone(),
         );
         let permission_sync = self
@@ -222,18 +277,8 @@ impl ChatWidget {
             .set_active_reasoning_effort_baseline(effort.as_ref());
         self.refresh_model_display();
         self.refresh_status_surfaces();
-        if previous_thread_id != self.thread_id
-            && self.should_prefetch_rate_limits()
-            && (self.current_model() == crate::model_catalog::LUNA_RESERVE_MODEL
-                || self.backend_banner_fallback().is_some())
-        {
-            // Reconcile this task with retained account state before sending its initial/queued
-            // prompt. Do not wait for the next usage poll after /new, /resume or a thread switch.
-            self.hold_rate_limit_recovery();
-            self.app_event_tx
-                .send(AppEvent::ApplyBackendBannerFallback {
-                    thread_id: session.thread_id,
-                });
+        if previous_thread_id != self.thread_id {
+            self.schedule_backend_banner_fallback(session.thread_id);
         }
         self.sync_service_tier_commands();
         self.sync_worktrees_enabled();
@@ -264,10 +309,13 @@ impl ChatWidget {
             self.bump_active_cell_revision();
         }
         // Emit notices after replacing or removing the placeholder header.
-        if self.daybreak_enabled && previous_thread_id != self.thread_id {
+        if previous_thread_id != self.thread_id
+            && !matches!(display, SessionConfiguredDisplay::SideConversation)
+            && self.daybreak_enabled_for_model(self.current_model())
+        {
             self.add_info_message("Daybreak is on for new turns.".into(), /*hint*/ None);
         }
-        self.transcript.saw_copy_source_this_turn = false;
+        self.transcript.committed_turn_response = None;
         self.refresh_skills_for_current_cwd(/*force_reload*/ true);
         self.refresh_connector_mentions(/*force_refresh*/ false);
         let initial_user_message_pending = self.initial_user_message.is_some();
@@ -364,6 +412,7 @@ impl ChatWidget {
         self.turn_lifecycle.reset_thread();
         self.review = Default::default();
         self.transcript.take_active_cell();
+        self.transcript.pending_command_rows.clear();
         self.transcript.reset_copy_history();
         self.transcript.reset_turn_flags();
         for turn in retained_turns {
@@ -412,8 +461,8 @@ impl ChatWidget {
         )));
     }
 
-    /// Update status surfaces before a confirmed manual rename's server notification arrives.
-    pub(crate) fn expect_manual_thread_name(&mut self, thread_id: ThreadId, name: String) {
+    /// Show a provisional or manually chosen name before its server notification arrives.
+    pub(crate) fn display_thread_name(&mut self, thread_id: ThreadId, name: String) {
         if self.thread_id == Some(thread_id) {
             self.thread_name = Some(name);
             self.refresh_status_surfaces();

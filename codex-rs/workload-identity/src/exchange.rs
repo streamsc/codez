@@ -8,6 +8,8 @@ use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpError;
+use codex_http_client::RouteFailureClass;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use url::Host;
@@ -15,7 +17,6 @@ use url::Url;
 
 use crate::WorkloadIdentityConfig;
 use crate::WorkloadIdentityError;
-use crate::assertion::read_assertion;
 
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -175,7 +176,7 @@ impl WorkloadIdentityExchange {
         let permit = self.network_policy.acquire(&self.token_url)?;
         permit
             .run(async {
-                let assertion = read_assertion(&self.config.assertion_file).await?;
+                let assertion = self.config.assertion_source.acquire().await?;
                 let body = {
                     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
                     serializer
@@ -195,7 +196,7 @@ impl WorkloadIdentityExchange {
                     .timeout(REQUEST_TIMEOUT)
                     .send()
                     .await
-                    .map_err(|_| WorkloadIdentityError::ExchangeUnavailable)?;
+                    .map_err(classify_exchange_request_error)?;
                 if !response.status().is_success() {
                     return Err(WorkloadIdentityError::ExchangeRejected(
                         response.status().as_u16(),
@@ -225,6 +226,14 @@ impl WorkloadIdentityExchange {
                     .into_token()
             })
             .await?
+    }
+}
+
+fn classify_exchange_request_error(error: HttpError) -> WorkloadIdentityError {
+    if error.failure_class() == Some(RouteFailureClass::TlsError) {
+        WorkloadIdentityError::ExchangeTlsFailure
+    } else {
+        WorkloadIdentityError::ExchangeUnavailable
     }
 }
 

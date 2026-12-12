@@ -20,7 +20,6 @@ use codex_history::RetainedContextEntry;
 use codex_history::RetainedContextOrder;
 use codex_history::RetainedUserMessage;
 use codex_protocol::models::ContentItem;
-use codex_protocol::protocol::TruncationPolicy;
 
 use crate::ContextSection;
 use crate::GuardianRootMessage;
@@ -91,12 +90,11 @@ pub(crate) fn source_order_labels(
         })
 }
 
-/// Renders bounded originals even when transcript selection also includes their source messages.
+/// Collects originals even when transcript selection also includes their source messages.
 /// Presence in parent history alone cannot prove complete delivery to a reviewer.
 fn render_retained_instructions(
     context: &RetainedContext,
     render_assistant: impl Fn(&RetainedUserMessage) -> Option<GuardianRootMessage>,
-    target: crate::ContextTarget,
 ) -> Vec<RetainedInstructionItem> {
     // Legacy positional labels can shift after eviction. Keep resending their full
     // section instead of treating a previously delivered label as stable evidence.
@@ -115,11 +113,6 @@ fn render_retained_instructions(
                 }
                 if let Some(text) = render_assistant(message)
                     .map(|message| format!("Retained source order: {order}\n{}", message.render()))
-                    .filter(|text| {
-                        target == crate::ContextTarget::Sync
-                            || text.len()
-                                <= TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget()
-                    })
                 {
                     fragments.push(RetainedInstructionItem {
                         original_assistant_bytes: GuardianRootMessage::Assistant(
@@ -141,10 +134,7 @@ fn render_retained_instructions(
             "Retained source order: {order}\n{}",
             GuardianRootMessage::User(message.text.clone()).render()
         );
-        if message.complete
-            && (target == crate::ContextTarget::Sync
-                || text.len() <= TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget())
-        {
+        if message.complete {
             fragments.push(RetainedInstructionItem {
                 original_assistant_bytes: 0,
                 content: text,
@@ -199,14 +189,9 @@ impl SectionContributor for RetainedUserInstructionsSection {
         let Some(context) = input.history.retained_context() else {
             return Ok(None);
         };
-        let rendered = render_retained_instructions(
-            context,
-            |message| match input.target {
-                crate::ContextTarget::Sync => input.history.render_original_assistant(message),
-                crate::ContextTarget::Async => input.history.render_retained_assistant(message),
-            },
-            input.target,
-        );
+        let rendered = render_retained_instructions(context, |message| {
+            input.history.render_original_assistant(message)
+        });
         if rendered.is_empty() {
             // Preserve known-empty availability for history-based recovery below.
             // Empty delivery emits no message unless an earlier omission needs clearing.
@@ -237,16 +222,21 @@ impl SectionContributor for RetainedUserInstructionsSection {
 }
 
 impl ComposedContext {
-    /// Keeps the bounded originals available to restore after reviewer compaction.
+    /// Encrypted MCP calls also need their account details and handling instructions.
     pub fn retained_instructions(&self) -> Self {
         Self {
             sections: self
                 .sections
                 .iter()
-                .filter(|section| section.id == "retained_user_instructions")
+                .filter(|section| {
+                    section.id == "retained_user_instructions"
+                        || (section.id == "planned_action"
+                            && (self.encrypted_mcp_action
+                                || matches!(section.delivery, SectionDelivery::Message(_))))
+                })
                 .cloned()
                 .collect(),
-            truncations: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -360,7 +350,6 @@ impl ComposedContext {
             let SectionDelivery::UserContent(items) = &mut section.delivery else {
                 continue;
             };
-            // At most sixteen retained originals are checked; no history-sized index is needed.
             items.retain(|item| {
                 let keep = item.source.as_ref().is_none_or(|source| {
                     !delivered_sources.clone().any(|delivered| {
@@ -379,8 +368,24 @@ impl ComposedContext {
                 removed |= !keep;
                 if !keep && budgeting == crate::ContextBudgeting::Elastic {
                     truncations.retain(|observation| {
-                        observation.component != "retained_user_instructions"
+                        if observation.component != "retained_user_instructions"
                             || observation.source.as_ref() != item.source.as_ref()
+                        {
+                            return true;
+                        }
+                        // A complete duplicate supersedes this capped copy.
+                        let section = crate::ElasticSection::RetainedUserInstructions;
+                        if let Some(bytes) = self.truncated.per_item.get_mut(&section) {
+                            *bytes = bytes.saturating_sub(
+                                observation
+                                    .original_bytes
+                                    .saturating_sub(observation.retained_bytes),
+                            );
+                            if *bytes == 0 {
+                                self.truncated.per_item.remove(&section);
+                            }
+                        }
+                        false
                     });
                 }
                 keep

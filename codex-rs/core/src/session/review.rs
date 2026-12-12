@@ -101,12 +101,13 @@ pub(super) async fn spawn_review_thread(
     per_turn_config.service_tier = step_settings.service_tier.clone();
     let per_turn_config = Arc::new(per_turn_config);
     let review_turn_id = sub_id.to_string();
+    // TODO(anp): Carry each parent environment's permissions and sandbox into review metadata.
     #[allow(deprecated)]
     let windows_sandbox_selection = parent_turn_context
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .map(TurnEnvironment::windows_sandbox_selection_for_turn_metadata)
-        .unwrap_or_else(|| {
+        .unwrap_or_else(|_| {
             crate::tools::sandboxing::configured_windows_sandbox_selection(
                 parent_turn_context
                     .config
@@ -127,7 +128,9 @@ pub(super) async fn spawn_review_thread(
         parent_turn_context.cwd.clone(),
         &parent_turn_context.permission_profile(),
         windows_sandbox_selection,
-        parent_turn_context.network.is_some(),
+        parent_turn_context
+            .network_for(&parent_turn_context.permission_profile())
+            .is_some(),
         auto_review_enabled,
         &model_info,
     ));
@@ -143,11 +146,7 @@ pub(super) async fn spawn_review_thread(
     // Seed the child task with the review prompt as the initial user message.
     let input = vec![TurnInput::UserInput {
         metadata: Default::default(),
-        content: vec![UserInput::Text {
-            text: review_prompt,
-            // Review prompt is synthesized; no UI element ranges to preserve.
-            text_elements: Vec::new(),
-        }],
+        content: vec![ResolvedUserInput::text(review_prompt)],
         client_id: None,
     }];
     let tc = Arc::new(review_turn_context);

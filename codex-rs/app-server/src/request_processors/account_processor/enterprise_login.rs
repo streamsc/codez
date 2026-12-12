@@ -6,6 +6,7 @@ use super::*;
 use anyhow::Context;
 use codex_config::McpEmaRegistration;
 use codex_config::types::AuthKeyringBackendKind;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_mcp::ema_auth_scope;
 use codex_rmcp_client::EmaErrorDetail;
 use codex_rmcp_client::EnterpriseOAuthLoginRequest;
@@ -15,7 +16,7 @@ use tokio::sync::watch;
 
 pub(crate) struct EnterpriseLoginTarget {
     pub(crate) thread_id: String,
-    pub(crate) server_name: String,
+    pub(crate) server_key: codex_mcp::McpServerKey,
     pub(crate) registration: McpEmaRegistration,
 }
 
@@ -147,8 +148,9 @@ impl EnterpriseLoginState {
         let auth = self.auth_manager.auth_cached();
         let servers = codex_mcp::effective_mcp_servers(&config, auth.as_ref());
         config.xaa_enabled
+            && config.mcp_oauth_credentials_store_mode != OAuthCredentialsStoreMode::Disabled
             && config.auth_keyring_backend_kind == keyring_backend
-            && servers.get(&target.server_name).is_some_and(|server| {
+            && servers.get(&target.server_key).is_some_and(|server| {
                 server.config().enabled
                     && server.config().ema_registration() == Some(&target.registration)
             })

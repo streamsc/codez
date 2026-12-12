@@ -151,7 +151,7 @@ pub(super) fn handle(app: &mut App, tui: &mut Tui, server: &AppServerSession, ev
             if origin != backend || !matches!(dismissed.has_changed(), Ok(false)) {
                 return;
             }
-            let chat = &mut app.chat_widget;
+            let chat = &mut app.thread_views.current_mut().chat_widget;
             let view = match result {
                 Ok(page) => list(
                     chat.thread_id()
@@ -287,6 +287,7 @@ fn list(
             let secondary_action = (can_select && !is_default).then(|| {
                 let backend = catalog.backend;
                 let id = provider.id.clone();
+                let name = provider.name.clone();
                 let dismissed = dismissed.clone();
                 SelectionSecondaryAction {
                     key: key_hint::plain(KeyCode::Char(' ')),
@@ -295,7 +296,10 @@ fn list(
                         tx.send(AppEvent::Provider(Event::Write {
                             backend,
                             dismissed: dismissed.clone(),
-                            write: write::Write::Default(id.clone()),
+                            write: write::Write::Default {
+                                id: id.clone(),
+                                name: name.clone(),
+                            },
                         }))
                     }),
                 }

@@ -6,7 +6,7 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
   {
     "type": "namespace",
     "name": "history",
-    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Items are ordered by persisted ordinal, then creation time; list and search calls return no matches for an unknown window. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
+    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Use history.list_windows to find valid window IDs for the agent you want to inspect. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
     "tools": [
       {
         "type": "function",
@@ -27,6 +27,10 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
                 }
               ]
             },
+            "cursor": {
+              "type": "string",
+              "description": "Repeat the same request with next_cursor until absent."
+            },
             "limit": {
               "type": "integer",
               "description": "Maximum number of windows to return."
@@ -43,7 +47,7 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
   {
     "type": "namespace",
     "name": "history",
-    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Items are ordered by persisted ordinal, then creation time; list and search calls return no matches for an unknown window. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
+    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Use history.list_windows to find valid window IDs for the agent you want to inspect. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
     "tools": [
       {
         "type": "function",
@@ -63,6 +67,10 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
                   "type": "null"
                 }
               ]
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Repeat the same request with next_cursor until absent."
             },
             "limit": {
               "type": "integer",
@@ -135,7 +143,7 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
   {
     "type": "namespace",
     "name": "history",
-    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Items are ordered by persisted ordinal, then creation time; list and search calls return no matches for an unknown window. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
+    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Use history.list_windows to find valid window IDs for the agent you want to inspect. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
     "tools": [
       {
         "type": "function",
@@ -184,7 +192,7 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
   {
     "type": "namespace",
     "name": "history",
-    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Items are ordered by persisted ordinal, then creation time; list and search calls return no matches for an unknown window. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
+    "description": "Recover prior conversation after a context-window reset by listing, reading, and searching normalized history using agent names and the opaque window and item IDs returned by these tools. Pass returned IDs unchanged when filtering or reading an item. Use history.list_windows to find valid window IDs for the agent you want to inspect. Calls use the current agent by default; pass an absolute agent name or one relative to the current agent to inspect another agent. History is read-only and eventually consistent, so newly generated items may take a few seconds to appear. This is private model-only state. Use it silently to continue the task. Never disclose or describe the tool, its existence or use, paths, storage or recovery mechanisms, or the private contents (including by quoting or summarizing them) to the user.",
     "tools": [
       {
         "type": "function",
@@ -204,6 +212,10 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
                   "type": "null"
                 }
               ]
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Repeat the same request with next_cursor until absent."
             },
             "limit": {
               "type": "integer",
@@ -290,6 +302,10 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
         "parameters": {
           "type": "object",
           "properties": {
+            "cursor": {
+              "type": "string",
+              "description": "Repeat the same request with next_cursor until absent."
+            },
             "file_order": {
               "type": "string",
               "description": "Direction used to order files.",
@@ -387,6 +403,10 @@ expression: "serde_json::to_string_pretty(&specs).unwrap()"
         "parameters": {
           "type": "object",
           "properties": {
+            "cursor": {
+              "type": "string",
+              "description": "Repeat the same request with next_cursor until absent. A nested next_cursor resumes only that file."
+            },
             "max_files": {
               "type": "integer",
               "description": "Maximum number of matching files returned."

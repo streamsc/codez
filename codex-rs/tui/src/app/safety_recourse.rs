@@ -24,7 +24,7 @@ pub(super) async fn continue_with_rewrite(
     prompt: String,
 ) {
     if !supports_server(app_server)
-        || app.active_thread_id != Some(thread_id)
+        || app.active_thread_id() != Some(thread_id)
         || app.primary_thread_id != Some(thread_id)
         || app.chat_widget.last_turn_id() != Some(turn_id.as_str())
         || app.chat_widget.is_user_turn_pending_or_running()
@@ -35,7 +35,7 @@ pub(super) async fn continue_with_rewrite(
     let mut attached_fork = None;
     let result = async {
         ensure!(
-            !app.pending_server_profiles.contains_key(&thread_id),
+            !app.threads.pending_server_profiles.contains_key(&thread_id),
             "permissions are still updating"
         );
         let source = app_server
@@ -60,6 +60,7 @@ pub(super) async fn continue_with_rewrite(
             .fork_thread_at(
                 &app.local_settings,
                 config.clone(),
+                Some(app.chat_widget.session_workspace_roots()),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ Some(turn_id.clone()),
@@ -88,7 +89,7 @@ pub(super) async fn continue_with_rewrite(
         if let Some(input) = app.chat_widget.capture_thread_input_state() {
             app.agents_overview.input_states.insert(thread_id, input);
         }
-        app.retain_subscriptions_for_fork();
+        app.retain_thread_subscriptions();
         attached_fork = Some(fork_id);
         app.replace_chat_widget_with_app_server_thread(
             tui,
@@ -120,7 +121,7 @@ pub(super) async fn continue_with_rewrite(
             }
         }
     }
-    if attached_fork.is_some_and(|fork_id| app.active_thread_id == Some(fork_id)) {
+    if attached_fork.is_some_and(|fork_id| app.active_thread_id() == Some(fork_id)) {
         app.chat_widget
             .restore_user_message_to_composer(prompt.into());
     }

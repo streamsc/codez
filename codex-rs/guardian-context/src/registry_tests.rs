@@ -87,6 +87,7 @@ fn registry_collects_target_specific_sections_in_registration_order() {
         target: ContextTarget::Sync,
         history: &history,
         transcript: &transcript,
+        is_selected_exec_output: None,
         root_conversation: &[],
         root_conversation_candidates: None,
         trusted_user_answers: &[],
@@ -102,6 +103,7 @@ fn registry_collects_target_specific_sections_in_registration_order() {
         target: ContextTarget::Async,
         history: &history,
         transcript: &transcript,
+        is_selected_exec_output: None,
         root_conversation: &[],
         root_conversation_candidates: None,
         trusted_user_answers: &[],
@@ -168,6 +170,7 @@ fn registry_skips_optional_sections_and_stops_on_missing_required_evidence() {
                 target,
                 history: &[ResponseItem::Other],
                 transcript: &transcript,
+                is_selected_exec_output: None,
                 root_conversation: &[],
                 root_conversation_candidates: None,
                 trusted_user_answers: &[],
@@ -204,7 +207,7 @@ fn reused_registry_preserves_section_identity_and_source_roles() {
     ];
     let answers = ["assistant: Publish?\nuser: No.\n".to_string()];
     let reviews = super::PreviousReviews::try_from_fragments(vec![super::PreviousReview {
-        id: codex_protocol_test_support::uuid_v7_item_id_generator_for_test()("review"),
+        id: codex_thread_context_ids_test_support::thread_context_ids().next_item("review"),
         fragment: "<guardian_sync_review>debug-secret review</guardian_sync_review>".to_string(),
     }])
     .unwrap();
@@ -212,8 +215,10 @@ fn reused_registry_preserves_section_identity_and_source_roles() {
         environment_id: None,
         denied_paths: vec!["/private".into()],
         denied_globs: vec!["**/*.key".into()],
+        reviewing_escalated_exec: false,
     };
     let action = super::PlannedAction {
+        arguments_truncated: false,
         tool_descriptions: None,
         kind: super::PlannedActionKind::Command {
             json: r#"{"tool":"read_file","path":"debug-secret.json"}"#.into(),
@@ -256,6 +261,7 @@ fn reused_registry_preserves_section_identity_and_source_roles() {
             target,
             history: &history,
             transcript: &transcript,
+            is_selected_exec_output: None,
             root_conversation: &root,
             root_conversation_candidates: None,
             trusted_user_answers: &answers.iter().cloned().map(Into::into).collect::<Vec<_>>(),
@@ -365,6 +371,7 @@ fn reused_registry_preserves_section_identity_and_source_roles() {
         assert_eq!(context, expected);
         if target == ContextTarget::Sync {
             let oversized = super::PlannedAction {
+                arguments_truncated: false,
                 kind: super::PlannedActionKind::ToolCall(Box::new(
                     serde_json::from_value(serde_json::json!({
                         "type": "function_call", "call_id": "large", "name": "send_message",
@@ -435,6 +442,7 @@ fn reused_registry_preserves_section_identity_and_source_roles() {
                     target,
                     history: &[],
                     transcript: &transcript,
+                    is_selected_exec_output: None,
                     root_conversation: &[],
                     root_conversation_candidates: None,
                     trusted_user_answers: &[],

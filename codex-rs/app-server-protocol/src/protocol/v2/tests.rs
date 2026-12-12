@@ -324,7 +324,7 @@ fn thread_resume_response_round_trips_initial_turns_page() {
             recency_at: Some(1),
             status: ThreadStatus::Idle,
             path: None,
-            cwd: absolute_path("tmp"),
+            cwd: absolute_path("tmp").into(),
             cli_version: "0.0.0".to_string(),
             source: SessionSource::Exec,
             can_accept_direct_input: None,
@@ -334,12 +334,13 @@ fn thread_resume_response_round_trips_initial_turns_page() {
             git_info: None,
             name: None,
             daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
             turns: Vec::new(),
         },
         model: "gpt-5".to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: absolute_path("tmp"),
+        cwd: absolute_path("tmp").into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AskForApproval::OnRequest,
@@ -1271,6 +1272,7 @@ fn fs_get_metadata_response_round_trips_minimal_fields() {
         is_symlink: false,
         created_at_ms: 123,
         modified_at_ms: 456,
+        size_bytes: Some(5),
     };
 
     let value = serde_json::to_value(&response).expect("serialize fs/getMetadata response");
@@ -1282,12 +1284,28 @@ fn fs_get_metadata_response_round_trips_minimal_fields() {
             "isSymlink": false,
             "createdAtMs": 123,
             "modifiedAtMs": 456,
+            "sizeBytes": 5,
         })
     );
 
-    let decoded = serde_json::from_value::<FsGetMetadataResponse>(value)
+    let decoded = serde_json::from_value::<FsGetMetadataResponse>(value.clone())
         .expect("deserialize fs/getMetadata response");
     assert_eq!(decoded, response);
+
+    let mut legacy_value = value;
+    legacy_value
+        .as_object_mut()
+        .expect("metadata object")
+        .remove("sizeBytes");
+    let legacy = serde_json::from_value::<FsGetMetadataResponse>(legacy_value)
+        .expect("deserialize fs/getMetadata response from an older server");
+    assert_eq!(
+        legacy,
+        FsGetMetadataResponse {
+            size_bytes: None,
+            ..response
+        }
+    );
 }
 
 #[test]
@@ -2015,7 +2033,7 @@ fn sandbox_policy_round_trips_external_sandbox_network_access() {
         network_access: NetworkAccess::Enabled,
     };
 
-    let core_policy = v2_policy.to_core();
+    let core_policy = v2_policy.try_to_core().unwrap();
     assert_eq!(
         core_policy,
         codex_protocol::protocol::SandboxPolicy::ExternalSandbox {
@@ -2033,7 +2051,7 @@ fn sandbox_policy_round_trips_read_only_network_access() {
         network_access: true,
     };
 
-    let core_policy = v2_policy.to_core();
+    let core_policy = v2_policy.try_to_core().unwrap();
     assert_eq!(
         core_policy,
         codex_protocol::protocol::SandboxPolicy::ReadOnly {
@@ -2134,7 +2152,6 @@ fn config_granular_approval_policy_is_marked_experimental() {
         forced_chatgpt_workspace_id: None,
         forced_login_method: None,
         web_search: None,
-        client_search_provider: None,
         tools: None,
         instructions: None,
         developer_instructions: None,
@@ -2170,7 +2187,6 @@ fn config_approvals_reviewer_is_marked_experimental() {
         forced_chatgpt_workspace_id: None,
         forced_login_method: None,
         web_search: None,
-        client_search_provider: None,
         tools: None,
         instructions: None,
         developer_instructions: None,
@@ -2195,6 +2211,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
     let reason =
         crate::experimental_api::ExperimentalApi::experimental_reason(&ConfigRequirements {
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             allowed_login_methods: None,
             application: None,
@@ -2218,6 +2235,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             allow_browser_and_computer_use: None,
             allow_appshots: None,
             allow_remote_control: None,
+            allow_local: true,
             computer_use: None,
             browser_use: None,
             in_app_browser: None,
@@ -2237,6 +2255,21 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
         });
 
     assert_eq!(reason, Some("askForApproval.granular"));
+}
+
+#[test]
+fn config_requirements_read_defaults_allow_local_for_older_servers() {
+    let response: ConfigRequirementsReadResponse = serde_json::from_value(json!({
+        "requirements": { "allowRemoteControl": false }
+    }))
+    .expect("older requirements response should deserialize");
+
+    assert!(
+        response
+            .requirements
+            .expect("managed requirements")
+            .allow_local
+    );
 }
 
 #[test]
@@ -2566,9 +2599,9 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
                         type_: McpElicitationNumberType::Integer,
                         title: Some("Count".to_string()),
                         description: Some("How many items to create".to_string()),
-                        minimum: Some(1.0),
-                        maximum: Some(5.0),
-                        default: Some(3.0),
+                        minimum: Some(1.into()),
+                        maximum: Some(5.into()),
+                        default: Some(3.into()),
                     }),
                 ),
                 (
@@ -2604,40 +2637,23 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
 
 #[test]
 fn mcp_elicitation_preserves_integer_and_number_schema_wire_values() {
-    for (number_type, expected_type, expected_minimum, expected_maximum, expected_default) in [
+    let integers = json!({
+        "type": "integer",
+        "minimum": i64::MIN + 1,
+        "maximum": u64::MAX,
+        "default": 9_007_199_254_740_993_i64,
+    });
+    let numbers = json!({"type": "number", "minimum": 1.0, "maximum": 99.0, "default": 30.0});
+    for (input, expected) in [
+        (integers.clone(), integers),
+        (numbers.clone(), numbers),
         (
-            McpElicitationNumberType::Integer,
-            "integer",
-            json!(1),
-            json!(99),
-            json!(30),
-        ),
-        (
-            McpElicitationNumberType::Number,
-            "number",
-            json!(1.0),
-            json!(99.0),
-            json!(30.0),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99.0, "default": 30.0}),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99, "default": 30}),
         ),
     ] {
-        let schema = McpElicitationPrimitiveSchema::Number(McpElicitationNumberSchema {
-            type_: number_type,
-            title: None,
-            description: None,
-            minimum: Some(1.0),
-            maximum: Some(99.0),
-            default: Some(30.0),
-        });
-
-        assert_eq!(
-            serde_json::to_value(schema).expect("numeric elicitation schema must serialize"),
-            json!({
-                "type": expected_type,
-                "minimum": expected_minimum,
-                "maximum": expected_maximum,
-                "default": expected_default,
-            })
-        );
+        let schema: McpElicitationPrimitiveSchema = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), expected);
     }
 }
 
@@ -2694,6 +2710,7 @@ fn mcp_server_elicitation_response_serializes_nullable_content() {
 fn mcp_server_status_serializes_absent_server_info_as_null() {
     let response = ListMcpServerStatusResponse {
         data: vec![McpServerStatus {
+            environment_id: None,
             tool_list_meta: None,
             server_capabilities: None,
             tools_error: None,
@@ -2701,6 +2718,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2715,9 +2733,11 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
         json!({
             "data": [{
                 "name": "not-ready",
+                "environmentId": null,
                 "runtimeStatus": null,
                 "pluginId": null,
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverInfo": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
@@ -2747,6 +2767,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
     assert_eq!(
         status,
         McpServerStatus {
+            environment_id: None,
             tool_list_meta: None,
             server_capabilities: None,
             tools_error: None,
@@ -2754,6 +2775,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2764,7 +2786,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
 }
 
 #[test]
-fn mcp_server_status_updated_accepts_missing_thread_id() {
+fn mcp_server_status_updated_accepts_missing_thread_id_and_duration() {
     let notification: McpServerStatusUpdatedNotification = serde_json::from_value(json!({
         "name": "optional_broken",
         "status": "failed",
@@ -2775,7 +2797,9 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
     let expected = McpServerStatusUpdatedNotification {
         thread_id: None,
         name: "optional_broken".to_string(),
+        environment_id: None,
         status: McpServerStartupState::Failed,
+        duration_ms: None,
         error: Some("handshake failed".to_string()),
         failure_reason: None,
     };
@@ -2785,7 +2809,9 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
         json!({
             "threadId": null,
             "name": "optional_broken",
+            "environmentId": null,
             "status": "failed",
+            "durationMs": null,
             "error": "handshake failed",
             "failureReason": null,
         })
@@ -2793,12 +2819,14 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
 }
 
 #[test]
-fn mcp_server_status_updated_serializes_failure_reason() {
+fn mcp_server_status_updated_serializes_failure_reason_and_duration() {
     let notification =
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
             thread_id: Some("thread-1".to_string()),
             name: "expired-oauth".to_string(),
+            environment_id: Some("remote".to_string()),
             status: McpServerStartupState::Failed,
+            duration_ms: Some(482),
             error: Some("OAuth credentials expired".to_string()),
             failure_reason: Some(McpServerStartupFailureReason::ReauthenticationRequired),
         });
@@ -2810,7 +2838,9 @@ fn mcp_server_status_updated_serializes_failure_reason() {
             "params": {
                 "threadId": "thread-1",
                 "name": "expired-oauth",
+                "environmentId": "remote",
                 "status": "failed",
+                "durationMs": 482,
                 "error": "OAuth credentials expired",
                 "failureReason": "reauthenticationRequired",
             },
@@ -2822,6 +2852,7 @@ fn mcp_server_status_updated_serializes_failure_reason() {
 fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
     let response = ListMcpServerStatusResponse {
         data: vec![McpServerStatus {
+            environment_id: None,
             tool_list_meta: None,
             server_capabilities: None,
             tools_error: None,
@@ -2829,6 +2860,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
             runtime_status: None,
             plugin_id: Some("lookup@test".to_string()),
             http_origin: None,
+            http_url: None,
             server_info: Some(McpServerInfo {
                 name: "lookup-server".to_string(),
                 title: None,
@@ -2850,9 +2882,11 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
         json!({
             "data": [{
                 "name": "initialized",
+                "environmentId": null,
                 "runtimeStatus": null,
                 "pluginId": "lookup@test",
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
                 "serverInfo": {
@@ -2876,26 +2910,92 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
 
 #[test]
 fn sandbox_policy_round_trips_workspace_write_access() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = AbsolutePathBuf::from_absolute_path(directory.path()).expect("absolute root");
+    std::fs::create_dir(root.join(".git")).expect("git metadata");
     let v2_policy = SandboxPolicy::WorkspaceWrite {
-        writable_roots: vec![],
+        writable_roots: vec![root.clone().into(), root.clone().into()],
         network_access: true,
         exclude_tmpdir_env_var: false,
         exclude_slash_tmp: false,
     };
 
-    let core_policy = v2_policy.to_core();
+    let core_policy = v2_policy.try_to_core().unwrap();
     assert_eq!(
         core_policy,
         codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![],
+            writable_roots: vec![root.clone(), root],
             network_access: true,
             exclude_tmpdir_env_var: false,
             exclude_slash_tmp: false,
         }
     );
 
+    let profile = codex_protocol::models::PermissionProfile::from_legacy_sandbox_policy_template(
+        &core_policy,
+    );
+    assert!(
+        !profile
+            .file_system_sandbox_policy()
+            .entries
+            .iter()
+            .any(|entry| {
+                entry.access == codex_protocol::permissions::FileSystemAccessMode::Read
+                    && matches!(
+                        entry.path,
+                        codex_protocol::permissions::FileSystemPath::Path { .. }
+                    )
+            })
+    );
+
+    assert_eq!(
+        SandboxPolicy::from(
+            profile
+                .to_legacy_sandbox_policy_template()
+                .expect("portable legacy template")
+        ),
+        v2_policy,
+    );
+
     let back_to_v2 = SandboxPolicy::from(core_policy);
     assert_eq!(back_to_v2, v2_policy);
+}
+
+#[test]
+fn sandbox_policy_template_preserves_foreign_writable_roots() {
+    let root = if cfg!(windows) { "/extra" } else { r"C:\extra" };
+    let policy: SandboxPolicy = serde_json::from_value(json!({
+        "type": "workspaceWrite",
+        "writableRoots": [root],
+    }))
+    .expect("workspace-write policy");
+    let root = PathUri::try_from(LegacyAppPathString::from_string(root)).expect("foreign root");
+    let file_system = policy
+        .permission_profile_template()
+        .expect("permission profile template")
+        .file_system_sandbox_policy();
+    assert!(file_system.entries.iter().any(|entry| {
+        entry.access.can_write()
+            && matches!(&entry.path, codex_protocol::permissions::FileSystemPath::Path { path } if path == &root)
+    }));
+}
+
+#[test]
+fn sandbox_policy_rejects_home_relative_writable_roots_for_enforcement() {
+    let policy: SandboxPolicy = serde_json::from_value(json!({
+        "type": "workspaceWrite",
+        "writableRoots": ["~/extra"],
+    }))
+    .expect("workspace-write policy");
+    let home = std::env::current_dir().expect("current directory");
+    let result =
+        codex_utils_absolute_path::AbsolutePathBufGuard::with_home_directory(&home, || {
+            policy.try_to_core()
+        });
+    assert_eq!(
+        result.expect_err("writable roots must be absolute").kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]
@@ -2933,7 +3033,7 @@ fn sandbox_policy_deserializes_legacy_workspace_write_full_access_field() {
     assert_eq!(
         policy,
         SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![absolute_path("/workspace")],
+            writable_roots: vec![absolute_path("/workspace").into()],
             network_access: true,
             exclude_tmpdir_env_var: true,
             exclude_slash_tmp: true,
@@ -3172,31 +3272,48 @@ fn audio_references_round_trip_through_core_and_json() {
 }
 
 #[test]
-fn answer_moderation_exposes_nullable_display_fields() {
-    for (stored, expected) in [
-        (
-            json!({"moderated": false}),
-            json!({"moderated": false, "display": null}),
-        ),
-        (
-            json!({"moderated": true, "display": {
-                "action": "answerHelpline",
-                "checkTrustedContacts": false,
-            }}),
-            json!({"moderated": true, "display": {
-                "action": "answerHelpline",
-                "blockType": null,
-                "cyberTrustedAccess": null,
-                "checkTrustedContacts": false,
-            }}),
-        ),
+fn answer_moderation_preserves_the_display_instruction() {
+    for display in [
+        JsonValue::Null,
+        json!({"version":1, "mode":"show", "trustedContacts":"check",
+            "annotation":{"kind":"wellbeingHelpline", "subject":"prompt"}}),
+        json!({"version":1, "mode":"hide", "replacement":{"kind":"wellbeingPromptHelpline"}}),
+        json!({"version":1, "mode":"block", "reason":{"kind":"protection","protectionType":"omnimod"}}),
+        json!({"version":1, "mode":"block", "reason":{"kind":"cyber","trustedAccess":false}}),
     ] {
-        let core: codex_protocol::items::AgentMessageModeration =
-            serde_json::from_value(stored).unwrap();
+        let mut stored = json!({"moderated": !display.is_null(), "display": display});
+        let mut with_extra_fields = stored.clone();
+        if let Some(object) = with_extra_fields["display"].as_object_mut() {
+            object.insert("additionalV1Field".into(), json!(true));
+        }
+        let core = serde_json::from_value::<codex_protocol::items::AgentMessageModeration>(
+            with_extra_fields,
+        )
+        .unwrap();
+        stored["promptWellbeingResults"] = JsonValue::Null;
         assert_eq!(
             serde_json::to_value(AgentMessageModeration::from(core)).unwrap(),
-            expected
+            stored
         );
+    }
+}
+
+#[test]
+fn prompt_wellbeing_results_round_trip_with_or_without_display() {
+    for display in [
+        json!({"version": 1, "mode": "show", "trustedContacts": "check"}),
+        JsonValue::Null,
+    ] {
+        let stored = json!({
+            "moderated": true,
+            "display": display,
+            "promptWellbeingResults": [{"inputItemId":"msg_input_1","labels":[],"scores":{"U-S4":0.1}}]
+        });
+        let core: codex_protocol::items::AgentMessageModeration =
+            serde_json::from_value(stored.clone()).unwrap();
+        let decision: AgentMessageModeration =
+            serde_json::from_value(serde_json::to_value(core).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(decision).unwrap(), stored);
     }
 }
 
@@ -3328,6 +3445,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
 
     let agent_item_with_phase = TurnItem::AgentMessage(AgentMessageItem {
         moderation: Some(codex_protocol::items::AgentMessageModeration {
+            prompt_wellbeing_results: None,
             moderated: true,
             display: None,
         }),
@@ -3353,6 +3471,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::from(agent_item_with_phase),
         ThreadItemPayload::AgentMessage {
             moderation: Some(AgentMessageModeration {
+                prompt_wellbeing_results: None,
                 moderated: true,
                 display: None
             }),
@@ -3688,6 +3807,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let mcp_tool_call_item = TurnItem::McpToolCall(McpToolCallItem {
         id: "mcp-1".to_string(),
         server: "server".to_string(),
+        environment_id: Some("remote".to_string()),
         tool: "tool".to_string(),
         arguments: json!({"arg": "value"}),
         connector_id: Some("calendar".to_string()),
@@ -3709,6 +3829,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::McpToolCall {
             id: "mcp-1".to_string(),
             server: "server".to_string(),
+            environment_id: Some("remote".to_string()),
             tool: "tool".to_string(),
             status: McpToolCallStatus::InProgress,
             arguments: json!({"arg": "value"}),
@@ -3732,6 +3853,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let completed_mcp_tool_call_item = TurnItem::McpToolCall(McpToolCallItem {
         id: "mcp-2".to_string(),
         server: "server".to_string(),
+        environment_id: None,
         tool: "tool".to_string(),
         arguments: JsonValue::Null,
         connector_id: None,
@@ -3758,6 +3880,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::McpToolCall {
             id: "mcp-2".to_string(),
             server: "server".to_string(),
+            environment_id: None,
             tool: "tool".to_string(),
             status: McpToolCallStatus::Completed,
             arguments: JsonValue::Null,
@@ -3778,10 +3901,24 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
 }
 
 #[test]
+fn unsupported_answer_display_leaves_the_answer_restricted() {
+    for display in [
+        json!({"version": 2, "mode": "show", "trustedContacts": "skip"}),
+        json!({"version": 1, "mode": "unknown"}),
+    ] {
+        let parsed: AgentMessageModeration =
+            serde_json::from_value(json!({"moderated": false, "display": display})).unwrap();
+        assert!(parsed.moderated);
+        assert!(parsed.display.is_none());
+    }
+}
+
+#[test]
 fn mcp_tool_call_app_context_serializes_connector_id() {
     let item = ThreadItemPayload::McpToolCall {
         id: "mcp-1".to_string(),
         server: "codex_apps".to_string(),
+        environment_id: None,
         tool: "calendar.create_event".to_string(),
         status: McpToolCallStatus::InProgress,
         arguments: json!({}),
@@ -3807,6 +3944,7 @@ fn mcp_tool_call_app_context_serializes_connector_id() {
             "type": "mcpToolCall",
             "id": "mcp-1",
             "server": "codex_apps",
+            "environmentId": null,
             "tool": "calendar.create_event",
             "status": "inProgress",
             "arguments": {},
@@ -4904,6 +5042,22 @@ fn codex_error_info_serializes_http_status_code_in_camel_case() {
 fn core_error_info_converts_to_camel_case() {
     for (core, expected) in [
         (
+            CoreCodexErrorInfo::ApiKeySpendLimitExceeded,
+            json!("apiKeySpendLimitExceeded"),
+        ),
+        (
+            CoreCodexErrorInfo::ProjectSpendLimitExceeded,
+            json!("projectSpendLimitExceeded"),
+        ),
+        (
+            CoreCodexErrorInfo::OrganizationSpendLimitExceeded,
+            json!("organizationSpendLimitExceeded"),
+        ),
+        (
+            CoreCodexErrorInfo::UsageLimitExceeded,
+            json!("usageLimitExceeded"),
+        ),
+        (
             CoreCodexErrorInfo::PolicyCapacityUnavailable,
             json!("policyCapacityUnavailable"),
         ),
@@ -4912,7 +5066,7 @@ fn core_error_info_converts_to_camel_case() {
             CoreCodexErrorInfo::InferenceHookDenied,
             json!("inferenceHookDenied"),
         ),
-        (CoreCodexErrorInfo::BioPolicy, json!("other")),
+        (CoreCodexErrorInfo::BioPolicy, json!("bioPolicy")),
         (CoreCodexErrorInfo::InvalidPrompt, json!("other")),
         (
             CoreCodexErrorInfo::FlexUnavailable,
@@ -5010,6 +5164,71 @@ fn codex_error_info_serializes_active_turn_not_steerable_turn_kind_in_camel_case
 }
 
 #[test]
+fn dynamic_tool_native_wire_round_trip() {
+    let schema = serde_json::to_value(schemars::schema_for!(DynamicToolCallResult)).unwrap();
+    for wire in [
+        serde_json::json!({"success":true,"structuredContent":{"threads":[{"id":"🌿","text":"a\\n\\\"b"}]}}),
+        serde_json::json!({"success":true,"structuredContent":[]}),
+        serde_json::json!({"success":true,"structuredContent":{}}),
+        serde_json::json!({"success":true,"structuredContent":null}),
+        serde_json::json!({"success":false,"errorMessage":"History unavailable"}),
+        serde_json::json!({"success":true,"contentItems":[]}),
+    ] {
+        let mut extended = wire.clone();
+        extended["_meta"] = json!({"client": "extension"});
+        let response: DynamicToolCallResult = serde_json::from_value(extended).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+        let fields = wire.as_object().unwrap();
+        assert!(
+            schema["anyOf"].as_array().unwrap().iter().any(|variant| {
+                let variant = match variant["$ref"].as_str() {
+                    Some(reference) => schema
+                        .pointer(reference.strip_prefix('#').unwrap())
+                        .unwrap(),
+                    None => variant,
+                };
+                let required = variant["required"].as_array().unwrap();
+                required.len() == fields.len()
+                    && required
+                        .iter()
+                        .all(|key| fields.contains_key(key.as_str().unwrap()))
+            }),
+            "schema must accept the fields in {wire}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_tool_wire_rejects_ambiguous_results_and_inconsistent_errors() {
+    for wire in [
+        json!({"success":true,"contentItems":[],"structuredContent":null}),
+        json!({"success":true,"contentItems":[],"errorMessage":null}),
+        json!({"success":false,"contentItems":null,"structuredContent":{}}),
+        json!({"success":true,"_meta":{}}),
+        json!({"success":true,"structuredContent":{},"errorMessage":"error"}),
+        json!({"success":false,"contentItems":[],"errorMessage":"error"}),
+        json!({"success":true,"errorMessage":"error"}),
+    ] {
+        assert!(
+            serde_json::from_value::<DynamicToolCallResult>(wire.clone()).is_err(),
+            "unexpectedly accepted {wire}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_tool_call_advertises_native_result_format() {
+    let without_format = serde_json::json!({"threadId":"t","turnId":"u","callId":"c","namespace":null,"tool":"lookup","arguments":{}});
+    let mut params: super::DynamicToolCallParams =
+        serde_json::from_value(without_format.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&params).unwrap(), without_format);
+    params.supported_result_format = Some(super::DynamicToolResultFormat::StructuredContent);
+    let mut expected = without_format;
+    expected["supportedResultFormat"] = serde_json::json!("structuredContent");
+    assert_eq!(serde_json::to_value(params).unwrap(), expected);
+}
+
+#[test]
 fn dynamic_tool_response_serializes_content_items() {
     let value = serde_json::to_value(DynamicToolCallResponse {
         content_items: vec![DynamicToolCallOutputContentItem::InputText {
@@ -5092,6 +5311,11 @@ fn thread_start_params_preserve_explicit_null_service_tier() {
 
 #[test]
 fn thread_lifecycle_responses_default_missing_optional_fields() {
+    let cwd = if cfg!(windows) {
+        "/home/alice/repo"
+    } else {
+        r"D:\repo"
+    };
     let response = json!({
         "thread": {
             "id": "thread-id",
@@ -5104,7 +5328,7 @@ fn thread_lifecycle_responses_default_missing_optional_fields() {
             "updatedAt": 1,
             "status": { "type": "idle" },
             "path": null,
-            "cwd": absolute_path_string("tmp"),
+            "cwd": cwd,
             "cliVersion": "0.0.0",
             "source": "exec",
             "agentNickname": null,
@@ -5116,10 +5340,11 @@ fn thread_lifecycle_responses_default_missing_optional_fields() {
         "model": "gpt-5",
         "modelProvider": "openai",
         "serviceTier": null,
-        "cwd": absolute_path_string("tmp"),
+        "cwd": cwd,
         "approvalPolicy": "on-request",
         "approvalsReviewer": "user",
-        "sandbox": { "type": "dangerFullAccess" },
+        "runtimeWorkspaceRoots": [cwd],
+        "sandbox": { "type": "workspaceWrite", "writableRoots": [cwd] },
         "reasoningEffort": null
     });
 
@@ -5130,6 +5355,12 @@ fn thread_lifecycle_responses_default_missing_optional_fields() {
     let fork: ThreadForkResponse =
         serde_json::from_value(response.clone()).expect("thread/fork response");
 
+    for encoded in [json!(start), json!(resume), json!(fork)] {
+        assert_eq!(encoded["thread"]["cwd"], cwd);
+        assert_eq!(encoded["cwd"], cwd);
+        assert_eq!(encoded["runtimeWorkspaceRoots"], json!([cwd]));
+        assert_eq!(encoded["sandbox"]["writableRoots"], json!([cwd]));
+    }
     assert_eq!(start.instruction_sources, Vec::<LegacyAppPathString>::new());
     assert_eq!(start.thread.parent_thread_id, None);
     assert_eq!(start.thread.recency_at, None);
@@ -5241,6 +5472,76 @@ fn turn_start_params_preserve_explicit_null_service_tier() {
     let serialized_without_override =
         serde_json::to_value(&without_override).expect("params should serialize");
     assert_eq!(serialized_without_override.get("serviceTier"), None);
+}
+
+#[test]
+fn model_access_programs_preserve_availability_across_wire_formats() {
+    use codex_protocol::openai_models::ModelAccessPrograms as CoreModelAccessPrograms;
+
+    for (core_availability, app_server_availability, normalized_availability) in [
+        (json!("available"), json!("available"), json!("available")),
+        (
+            json!("enrollment_required"),
+            json!("enrollmentRequired"),
+            json!("enrollmentRequired"),
+        ),
+        (
+            json!("unavailable_for_model"),
+            json!("unavailableForModel"),
+            json!("unavailableForModel"),
+        ),
+        (json!("default"), json!("default"), json!("default")),
+        (
+            json!("future_status"),
+            json!("futureStatus"),
+            json!("default"),
+        ),
+    ] {
+        let core: CoreModelAccessPrograms = serde_json::from_value(json!({
+            "cyber": ["standard", "daybreak_blue", "daybreak_red"],
+            "daybreak_availability": core_availability,
+        }))
+        .expect("catalog availability should deserialize");
+        let app_server: ModelAccessPrograms = serde_json::from_value(json!({
+            "cyber": ["standard", "daybreakBlue", "daybreakRed"],
+            "daybreakAvailability": app_server_availability,
+        }))
+        .expect("app-server availability should deserialize");
+
+        assert_eq!(ModelAccessPrograms::from(core.clone()), app_server);
+        assert_eq!(CoreModelAccessPrograms::from(app_server.clone()), core);
+        assert_eq!(
+            serde_json::to_value(app_server).expect("model access programs should serialize"),
+            json!({
+                "cyber": ["standard", "daybreakBlue", "daybreakRed"],
+                "daybreakAvailability": normalized_availability,
+            }),
+        );
+    }
+
+    let legacy_core: CoreModelAccessPrograms = serde_json::from_value(json!({
+        "cyber": ["standard", "daybreak_blue"],
+    }))
+    .expect("old catalog metadata should deserialize");
+    let legacy_app_server: ModelAccessPrograms = serde_json::from_value(json!({
+        "cyber": ["standard", "daybreakBlue"],
+    }))
+    .expect("old app-server metadata should deserialize");
+    assert_eq!(
+        ModelAccessPrograms::from(legacy_core.clone()),
+        legacy_app_server,
+    );
+    assert_eq!(
+        CoreModelAccessPrograms::from(legacy_app_server.clone()),
+        legacy_core
+    );
+    assert_eq!(
+        serde_json::to_value(legacy_app_server).expect("legacy programs should serialize"),
+        json!({
+            "cyber": ["standard", "daybreakBlue"],
+            "daybreakAvailability": "default",
+        }),
+    );
 }
 
 #[test]
@@ -5605,4 +5906,14 @@ fn feedback_paths_preserve_native_wire_spelling_before_host_validation() {
             path
         );
     }
+}
+
+#[test]
+fn an_undated_live_voice_item_preserves_its_wire_shape() {
+    let wire = serde_json::json!({
+        "id": "speech", "realtimeSessionId": "voice", "type": "transcriptSegment",
+        "role": "assistant", "text": "hello",
+    });
+    let item: ThreadRealtimeItem = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(item).unwrap(), wire);
 }

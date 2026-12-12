@@ -23,6 +23,9 @@ use crate::tui::TuiEvent;
 impl StartupDraftPump {
     pub(super) fn handle_event(&mut self, tui: &mut Tui, event: TuiEvent) -> io::Result<()> {
         let screen_size = tui.screen_size_for_event(&event)?;
+        if matches!(&event, TuiEvent::Resize(_) | TuiEvent::Resume) {
+            self.blossom.get_mut().invalidate_window_size();
+        }
         if tui.dismiss_shortcut_on_input(&event, &mut self.key_chord_matcher) {
             return Ok(());
         }
@@ -45,7 +48,14 @@ impl StartupDraftPump {
                     kind: KeyEventKind::Press | KeyEventKind::Repeat,
                     ..
                 }) if modifiers.is_empty() => {
-                    if started_at.elapsed() <= STARTUP_PASTE_NEWLINE_TIMEOUT {
+                    // Text may still follow a deferred newline, but a fresh Enter
+                    // can confirm the visible draft once its paste window closes.
+                    if started_at.elapsed() <= STARTUP_PASTE_NEWLINE_TIMEOUT
+                        && self
+                            .bottom_pane
+                            .composer_paste_deadline()
+                            .is_none_or(|deadline| Instant::now().into_std() <= deadline)
+                    {
                         newlines.push('\n');
                         self.pending_paste_newline = Some((Instant::now(), newlines));
                         return Ok(());
@@ -72,6 +82,16 @@ impl StartupDraftPump {
         }
         match event {
             TuiEvent::Key(key) => {
+                let key =
+                    self.bottom_pane
+                        .keymap()
+                        .resolve_layout(key, &self.key_chord_matcher, || {
+                            if self.initial_screen == StartupDraftInitialScreen::Composer {
+                                self.bottom_pane.keymap_contexts()
+                            } else {
+                                crate::keymap::KeymapContextSet::default()
+                            }
+                        });
                 if self.initial_screen != StartupDraftInitialScreen::Composer
                     && !key_hint::ctrl(KeyCode::Char('c')).is_press(key)
                     && !key_hint::ctrl(KeyCode::Char('d')).is_press(key)
@@ -94,25 +114,28 @@ impl StartupDraftPump {
                 };
                 if key.code == KeyCode::Enter
                     && key.modifiers.is_empty()
-                    && self.bottom_pane.is_in_paste_burst()
+                    && (self.bottom_pane.is_startup_composer_action(key)
+                        || !self.bottom_pane.is_safe_startup_editor_key(key))
                 {
                     let text_len = self.bottom_pane.composer_text().len();
-                    self.bottom_pane.flush_composer_paste_burst();
-                    if self
+                    let retained_paste = self
                         .bottom_pane
-                        .composer_text()
-                        .len()
-                        .saturating_sub(text_len)
-                        > 1
-                        && (self.bottom_pane.is_startup_composer_action(key)
-                            || !self.bottom_pane.is_safe_startup_editor_key(key))
+                        .has_startup_paste_window(Instant::now().into_std());
+                    self.bottom_pane.flush_composer_paste_burst();
+                    if retained_paste
+                        || self
+                            .bottom_pane
+                            .composer_text()
+                            .len()
+                            .saturating_sub(text_len)
+                            > 1
                     {
                         self.pending_paste_newline = Some((Instant::now(), "\n".to_string()));
                     }
                 }
                 if self.initial_screen == StartupDraftInitialScreen::Composer
                     && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                    && self.session_action != super::StartupDraftSessionAction::NewFromCommandCenter
+                    && self.session_action != super::StartupDraftSessionAction::NewWhileRunning
                     && self.bottom_pane.is_startup_submit_key(key)
                 {
                     self.bottom_pane.flush_composer_paste_burst();
@@ -141,12 +164,12 @@ impl StartupDraftPump {
                 }
                 let previous_text = self.bottom_pane.composer_text();
                 if let Err(error) = handle_startup_draft_key(&mut self.bottom_pane, key)
-                    && !(self.session_action
-                        == super::StartupDraftSessionAction::NewFromCommandCenter
+                    && !(self.session_action == super::StartupDraftSessionAction::NewWhileRunning
                         && StartupCancelled::matches(&error))
                 {
                     if StartupCancelled::matches(&error)
-                        && let Err(clear_error) = tui.terminal.clear()
+                        && !tui.terminal.viewport_area.is_empty()
+                        && let Err(clear_error) = tui.draw(/*height*/ 0, |_| {})
                     {
                         tracing::warn!(
                             error = %clear_error,
@@ -179,7 +202,7 @@ impl StartupDraftPump {
                     || !matches!(
                         self.session_action,
                         super::StartupDraftSessionAction::New
-                            | super::StartupDraftSessionAction::NewFromCommandCenter
+                            | super::StartupDraftSessionAction::NewWhileRunning
                     )
                 {
                     return Ok(());

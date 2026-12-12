@@ -32,6 +32,7 @@ pub(super) fn execute_request(
     request: ExecuteRequest,
 ) -> Result<grpc::ExecuteRequest, String> {
     Ok(grpc::ExecuteRequest {
+        catalog_revision: None,
         session_id: session_id.to_string(),
         execution_id,
         tool_call_id: request.tool_call_id,
@@ -58,6 +59,7 @@ fn tool_definition(definition: ToolDefinition) -> Result<grpc::ToolDefinition, S
             namespace: definition.tool_name.namespace,
         }),
         description: definition.description,
+        signature: definition.signature,
         kind: match definition.kind {
             CodeModeToolKind::Function => grpc::ToolKind::Function as i32,
             CodeModeToolKind::Freeform => grpc::ToolKind::Freeform as i32,

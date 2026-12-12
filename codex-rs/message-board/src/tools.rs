@@ -7,9 +7,9 @@ mod spec;
 use self::selection::MessageBoardTool;
 use crate::AgentMessageBoard;
 use crate::AppendRequest;
-use crate::BoardReadView;
 use crate::ChannelQuery;
 use crate::CreateChannelRequest;
+use crate::Page;
 use crate::PageRequest;
 use crate::PermissionDenied;
 use crate::PostDestination;
@@ -35,16 +35,18 @@ use codex_tools::ToolExecutor;
 use codex_tools::ToolExecutorFuture;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_utils_cached_str::CodexCachedStr;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::json;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 /// Maximum size of a message-board tool's raw JSON arguments, in KiB.
 pub const MAX_TOOL_ARGUMENT_KIB: usize = 128;
 /// Maximum response size including JSON escaping and metadata, for direct and Code Mode calls.
-pub const MAX_TOOL_RESPONSE_BYTES: usize = 8_000;
+pub const MAX_TOOL_RESPONSE_BYTES: usize = 11_900;
 
 /// Creates only the selected tools, in the supplied order, without registering them.
 /// The caller and its path must come from the host's authoritative tree metadata.
@@ -58,47 +60,7 @@ pub fn message_board_tools(
     namespace: Option<&str>,
     namespace_description: &str,
     tool_messages: Option<&MultiAgentToolMessages>,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-    bind_tools(
-        tools,
-        ToolTarget::Live(board),
-        caller,
-        caller_path,
-        namespace,
-        namespace_description,
-        tool_messages,
-    )
-}
-
-/// Creates the channel, thread, search and post read tools for one captured view.
-pub fn message_board_read_tools(
-    view: Arc<dyn BoardReadView>,
-    caller: ThreadId,
-    caller_path: AgentPath,
-    namespace: Option<&str>,
-    namespace_description: &str,
-    tool_messages: Option<&MultiAgentToolMessages>,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-    bind_tools(
-        &MessageBoardTool::READ_ONLY,
-        ToolTarget::Fixed(view),
-        caller,
-        caller_path,
-        namespace,
-        namespace_description,
-        tool_messages,
-    )
-}
-
-fn bind_tools(
-    tools: &[MessageBoardTool],
-    target: ToolTarget,
-    caller: ThreadId,
-    caller_path: AgentPath,
-    namespace: Option<&str>,
-    namespace_description: &str,
-    tool_messages: Option<&MultiAgentToolMessages>,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+) -> Vec<Arc<dyn ToolExecutor>> {
     tools
         .iter()
         .map(|&tool| {
@@ -114,32 +76,26 @@ fn bind_tools(
                 caller,
                 caller_path: caller_path.clone(),
                 tool,
-                target: target.clone(),
+                board: Arc::clone(&board),
                 namespace: namespace.map(str::to_owned),
                 namespace_description: namespace_description.to_owned(),
                 description: tool_message.and_then(|tool| tool.description.clone()),
-            }) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
+            }) as Arc<dyn ToolExecutor>
         })
         .collect()
-}
-
-#[derive(Clone)]
-enum ToolTarget {
-    Live(Arc<dyn AgentMessageBoard>),
-    Fixed(Arc<dyn BoardReadView>),
 }
 
 struct BoardTool {
     caller: ThreadId,
     caller_path: AgentPath,
     tool: MessageBoardTool,
-    target: ToolTarget,
+    board: Arc<dyn AgentMessageBoard>,
     namespace: Option<String>,
     namespace_description: String,
-    description: Option<String>,
+    description: Option<CodexCachedStr>,
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for BoardTool {
+impl ToolExecutor for BoardTool {
     fn tool_name(&self) -> ToolName {
         ToolName::new(self.namespace.clone(), self.tool.name())
     }
@@ -155,10 +111,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for BoardTool {
         MessageBoardTool::READ_ONLY.contains(&self.tool)
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             let raw = call.function_arguments()?;
             if raw.len() > MAX_TOOL_ARGUMENT_KIB * 1024 {
@@ -210,13 +163,14 @@ impl BoardTool {
                 SortDirection::OldestFirst
             }
         };
-        match (self.tool, &self.target) {
-            (MessageBoardTool::UpsertChannel, ToolTarget::Live(board)) => {
+        let board = &self.board;
+        match self.tool {
+            MessageBoardTool::UpsertChannel => {
                 let request = serde_json::from_str(raw).map_err(model_error)?;
                 self.check_mutation_budget(budget, /*target_path_bytes*/ 0)?;
                 encode(board.upsert_channel(caller, request).await)
             }
-            (MessageBoardTool::CreateChannel, ToolTarget::Live(board)) => {
+            MessageBoardTool::CreateChannel => {
                 let arguments::CreateChannel {
                     channel_name,
                     description,
@@ -247,7 +201,7 @@ impl BoardTool {
                         .await,
                 )
             }
-            (MessageBoardTool::GetChannels, target) => {
+            MessageBoardTool::GetChannels | MessageBoardTool::GetChannelNames => {
                 let arguments::GetChannels {
                     query,
                     recent_first,
@@ -255,20 +209,35 @@ impl BoardTool {
                     cursor,
                 } = serde_json::from_str(raw).map_err(model_error)?;
                 let limit = page_limit(limit);
-                bounded_read(budget, limit, |scale| {
+                let list = |scale| {
                     let request = ChannelQuery {
                         query: query.clone(),
                         direction: direction(recent_first),
                         page: page(limit, cursor.clone(), scale),
                     };
-                    match target {
-                        ToolTarget::Live(board) => board.list_channels(caller, request),
-                        ToolTarget::Fixed(view) => view.list_channels(caller, request),
-                    }
-                })
-                .await
+                    board.list_channels(caller, request)
+                };
+                if self.tool == MessageBoardTool::GetChannelNames {
+                    bounded_read(budget, limit, |scale| {
+                        let listing = list(scale);
+                        Box::pin(async move {
+                            let page = listing.await?.channels;
+                            Ok(Page {
+                                results: page
+                                    .results
+                                    .into_iter()
+                                    .map(|channel| json!({ "channel_name": channel.channel_name }))
+                                    .collect(),
+                                next_cursor: page.next_cursor,
+                            })
+                        })
+                    })
+                    .await
+                } else {
+                    bounded_read(budget, limit, list).await
+                }
             }
-            (MessageBoardTool::ListThreads, target) => {
+            MessageBoardTool::ListThreads => {
                 let arguments::ListThreads {
                     channel_name,
                     sort,
@@ -287,14 +256,11 @@ impl BoardTool {
                         max_chars_per_post: nonzero(max_chars_per_post / scale),
                         page: page(limit, cursor.clone(), scale),
                     };
-                    match target {
-                        ToolTarget::Live(board) => board.list_threads(caller, request),
-                        ToolTarget::Fixed(view) => view.list_threads(caller, request),
-                    }
+                    board.list_threads(caller, request)
                 })
                 .await
             }
-            (MessageBoardTool::SearchPosts, target) => {
+            MessageBoardTool::SearchPosts => {
                 let arguments::SearchPosts {
                     channel_name,
                     query,
@@ -319,14 +285,11 @@ impl BoardTool {
                         max_chars_per_post: nonzero(max_chars_per_post / scale),
                         page: page(limit, cursor.clone(), scale),
                     };
-                    match target {
-                        ToolTarget::Live(board) => board.search_posts(caller, request),
-                        ToolTarget::Fixed(view) => view.search_posts(caller, request),
-                    }
+                    board.search_posts(caller, request)
                 })
                 .await
             }
-            (MessageBoardTool::ReadThread, target) => {
+            MessageBoardTool::ReadThread => {
                 let arguments::ReadThread {
                     thread_id,
                     limit,
@@ -341,14 +304,11 @@ impl BoardTool {
                         max_chars_per_post: nonzero(max_chars_per_post / scale),
                         page: page(limit, cursor.clone(), scale),
                     };
-                    match target {
-                        ToolTarget::Live(board) => board.read_thread(caller, request),
-                        ToolTarget::Fixed(view) => view.read_thread(caller, request),
-                    }
+                    board.read_thread(caller, request)
                 })
                 .await
             }
-            (MessageBoardTool::ReadPost, target) => {
+            MessageBoardTool::ReadPost => {
                 let arguments::ReadPost {
                     message_id,
                     offset_chars,
@@ -361,17 +321,11 @@ impl BoardTool {
                         offset_chars: offset_chars.unwrap_or_default(),
                         limit_chars: nonzero(limit_chars / scale),
                     };
-                    match target {
-                        ToolTarget::Live(board) => board.read_post(caller, request),
-                        ToolTarget::Fixed(view) => view.read_post(caller, request),
-                    }
+                    board.read_post(caller, request)
                 })
                 .await
             }
-            (
-                MessageBoardTool::Subscribe | MessageBoardTool::Unsubscribe,
-                ToolTarget::Live(board),
-            ) => {
+            MessageBoardTool::Subscribe | MessageBoardTool::Unsubscribe => {
                 let arguments::Subscription {
                     channel_name,
                     thread_id,
@@ -407,7 +361,7 @@ impl BoardTool {
                         .await,
                 )
             }
-            (MessageBoardTool::Post | MessageBoardTool::Append, ToolTarget::Live(board)) => {
+            MessageBoardTool::Post | MessageBoardTool::Append => {
                 let arguments::Post {
                     text,
                     channel_name,
@@ -476,10 +430,6 @@ impl BoardTool {
                         .await
                 })
             }
-            (_, ToolTarget::Fixed(_)) => Err(FunctionCallError::Fatal(
-                "A board mutation was bound to a read-only view".to_string(),
-            )
-            .into()),
         }
     }
 

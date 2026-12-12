@@ -2,19 +2,32 @@
 
 use super::TurnProfileState;
 use super::duration_to_u64_ms;
+use codex_analytics::IncompleteReason;
 use codex_analytics::TurnCriticalPath;
 use codex_analytics::TurnCriticalPathDurations;
 use codex_otel::TURN_CRITICAL_PATH_CAPTURE_METRIC;
 use codex_otel::TURN_CRITICAL_PATH_COMPONENT_METRIC;
 use codex_otel::TURN_CRITICAL_PATH_DURATION_METRIC;
+use codex_utils_critical_path::CriticalPath;
 use std::time::Instant;
 
-pub(super) fn completed_critical_path(state: &TurnProfileState, end: Instant) -> TurnCriticalPath {
+pub(super) fn critical_path(
+    state: &TurnProfileState,
+    path: Option<&CriticalPath>,
+    end: Instant,
+) -> TurnCriticalPath {
     if !state.capture_enabled {
         return TurnCriticalPath::Disabled;
     }
-    let (Some(path), Some(start)) = (&state.path, state.started_at) else {
-        return TurnCriticalPath::Incomplete;
+    let (Some(path), Some(start)) = (path, state.started_at) else {
+        let mut reasons = state.incomplete_reasons.clone();
+        if state.started_at.is_none() && !reasons.contains(&IncompleteReason::MissingTurnStart) {
+            reasons.push(IncompleteReason::MissingTurnStart);
+        }
+        if reasons.is_empty() {
+            reasons.push(IncompleteReason::Unclassified);
+        }
+        return TurnCriticalPath::Incomplete(reasons);
     };
     let totals = path.durations(start, end);
     TurnCriticalPath::Complete(TurnCriticalPathDurations {

@@ -116,6 +116,13 @@ pub(crate) async fn prepare_prompt(
         let mut messages = context.into_annotated_messages();
         for envelope in &mut messages {
             let message = &mut envelope.item;
+            // The native action and its evidence-only output need no text annotations.
+            if matches!(
+                message,
+                ResponseItem::FunctionCall { .. } | ResponseItem::FunctionCallOutput { .. }
+            ) {
+                continue;
+            }
             let ResponseItem::Message { content, .. } = message else {
                 return Err(CodexErr::InvalidRequest(
                     "expected restored Guardian text".to_owned(),
@@ -148,7 +155,7 @@ pub(crate) async fn prepare_prompt(
             })?;
         }
         restored = session
-            .prepare_annotated_conversation_items_for_history(step.turn.as_ref(), model, messages)
+            .prepare_conversation_items_for_history(step.turn.as_ref(), model, messages)
             .await
             .0;
         prompt

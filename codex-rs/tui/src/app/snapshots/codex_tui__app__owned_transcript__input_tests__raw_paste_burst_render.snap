@@ -1,9 +1,8 @@
 ---
 source: tui/src/app/owned_transcript_input_tests.rs
-assertion_line: 815
-expression: "format!(\"During paste:\\n{during_paste}\\n\\nAfter flush:\\n{}\", screen(&tui))"
+expression: "format!(\"Before first draw:\\n{before_draw}\\n\\nAfter flush:\\n{}\", screen(&tui))"
 ---
-During paste:
+Before first draw:
 Before paste
 
 
@@ -24,14 +23,13 @@ Before paste
 
 
 
-› Ask Codez to do anything
+› Ask Codex to do anything
 
   GPT-5.6-Sol default · /tmp/project
   ? for shortcuts
 
 After flush:
 After paste
-
 
 
 

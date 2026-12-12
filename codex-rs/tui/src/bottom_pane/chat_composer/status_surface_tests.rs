@@ -39,7 +39,7 @@ fn extension_status_line_clips_links_to_footer_layout() {
     }"#
     .parse()
     .unwrap();
-    composer.set_status_line(Some(FooterContent::from(tree)));
+    composer.set_status_line(Some(StatusLine::from(tree)));
 
     for separate_status_line in [false, true] {
         for width in [12, 40] {
@@ -128,6 +128,26 @@ fn frame(buffer: &Buffer) -> String {
 }
 
 #[test]
+fn status_line_keeps_the_caret_anchored_while_typing() {
+    let mut composer = composer();
+    let options = ComposerRenderOptions {
+        separate_status_line: true,
+        max_height: Some(5),
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    for key in [None, Some(KeyCode::Char('x')), Some(KeyCode::Backspace)] {
+        if let Some(key) = key {
+            composer.handle_key_event(KeyEvent::from(key));
+        }
+        let height = composer.desired_height_with_options(/*width*/ 48, options);
+        let area = Rect::new(0, 5 - height, 48, height);
+        rows.push(composer.cursor_pos_with_options(area, options).unwrap().1);
+    }
+    assert_eq!(rows, [1, 1, 1]);
+}
+
+#[test]
 fn extension_uses_the_full_width_after_resize() {
     let mut composer = composer();
     composer.footer.show_warnings_key = None;
@@ -137,7 +157,7 @@ fn extension_uses_the_full_width_after_resize() {
         {"type":"link","props":{"href":"https://example.com/pr/12345"},"children":["12345"]}]}]}"#
             .parse()
             .unwrap();
-    composer.set_status_line(Some(FooterContent::from(tree)));
+    composer.set_status_line(Some(StatusLine::from(tree)));
     composer.set_collaboration_modes_enabled(/*enabled*/ true);
     let linked_number: String = "12345"
         .chars()
@@ -146,7 +166,7 @@ fn extension_uses_the_full_width_after_resize() {
     for fullscreen in [false, true] {
         for (width, mode, expected_rows) in [
             (16, None, 1),
-            (15, None, if fullscreen { 2 } else { 1 }),
+            (15, None, if fullscreen { 3 } else { 1 }),
             (16, None, 1),
             (27, Some(CollaborationModeIndicator::Plan), 1),
             (19, Some(CollaborationModeIndicator::Plan), 1),
@@ -160,6 +180,10 @@ fn extension_uses_the_full_width_after_resize() {
             let height = composer.desired_height_with_options(width, options);
             let (buffer, rows) = render_status(&composer, Rect::new(0, 0, width, height), options);
             assert_eq!(rows.len(), expected_rows);
+            if expected_rows == 3 {
+                assert_eq!(rows[1], "");
+                assert!(rows[2].contains(&linked_number));
+            }
             for row in &rows {
                 assert_eq!(*row, strip_osc8(row).replace("12345", &linked_number));
             }
@@ -173,7 +197,17 @@ fn extension_uses_the_full_width_after_resize() {
 #[test]
 fn provider_status_and_hints_use_separate_rows() {
     let mut composer = composer();
-    let tree: crate::ui_tree::UiTree = r#"{"type":"row","props":{"wrap":"wrap","gap":2},"children":[{"type":"bold","children":["codex-internal"]},"feat/statusline","Build 1042","128 tests passed","Deploy ready"]}"#.parse().unwrap();
+    let tree: crate::ui_tree::UiTree = r#"{
+        "type":"row", "props":{"wrap":"wrap","gap":2}, "children":[
+            {"type":"bold","children":["codex-internal"]},
+            {"type":"text","children":["feat/statusline"]},
+            {"type":"text","children":["Build 1042"]},
+            {"type":"text","children":["128 tests passed"]},
+            {"type":"text","children":["Deploy ready"]}
+        ]
+    }"#
+    .parse()
+    .unwrap();
     composer.set_status_line(Some(tree.into()));
     composer.set_collaboration_modes_enabled(/*enabled*/ true);
     composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
@@ -205,7 +239,7 @@ fn provider_status_and_hints_use_separate_rows() {
 fn status_rows_respect_host_budget_and_yield_to_the_draft() {
     let mut composer = composer();
     let tree: crate::ui_tree::UiTree = r#""one\ntwo\nthree\nfour\nfive""#.parse().unwrap();
-    composer.set_status_line(Some(FooterContent::from(tree)));
+    composer.set_status_line(Some(StatusLine::from(tree)));
     composer.set_text_content("a\nb\nc".into(), Vec::new(), Vec::new());
     composer.move_cursor_to_end();
     for separate_status_line in [false, true] {
@@ -252,8 +286,19 @@ fn status_rows_respect_host_budget_and_yield_to_the_draft() {
         ["one…"]
     );
     composer.set_collaboration_mode_indicator(/*indicator*/ None);
+    let options = ComposerRenderOptions {
+        separate_status_line: true,
+        max_height: Some(14),
+        ..Default::default()
+    };
+    let area = Rect::new(0, 0, 7, 14);
+    assert_eq!(
+        render_status(&composer, area, options).1,
+        ["one", "two", "three", "four…"]
+    );
     let tree: crate::ui_tree::UiTree = r#""x\ny""#.parse().unwrap();
-    composer.set_status_line(Some(FooterContent::from(tree)));
+    composer.set_status_line(Some(StatusLine::from(tree)));
+    assert_eq!(render_status(&composer, area, options).1, ["x", "y"]);
     assert_eq!(
         composer.footer_hint_height(/*width*/ 7, ComposerRenderOptions::default()),
         0
@@ -266,7 +311,7 @@ fn status_rows_respect_host_budget_and_yield_to_the_draft() {
 }
 
 #[test]
-fn sidebar_focus_collapses_extension_status_to_its_dim_line() {
+fn sidebar_focus_keeps_dim_extension_status_rows() {
     let mut composer = composer();
     composer.insert_str("draft");
     let tree: crate::ui_tree::UiTree = r#""one\ntwo\nthree\nfour""#.parse().unwrap();
@@ -283,6 +328,14 @@ fn sidebar_focus_collapses_extension_status_to_its_dim_line() {
         if unfocused {
             assert_eq!(composer.footer.warning_notice_area.get(), None);
             assert!(!buffer.content.iter().any(|cell| cell.symbol() == "⚠"));
+            let status = composer.layout_with_options(buffer.area, options).status;
+            for y in status.y..status.bottom() {
+                assert!(
+                    buffer[(status.x, y)]
+                        .modifier
+                        .contains(ratatui::style::Modifier::DIM)
+                );
+            }
         }
         rows.join("\n")
     });
@@ -292,7 +345,9 @@ fn sidebar_focus_collapses_extension_status_to_its_dim_line() {
     three
     four
     ---
-    one…
+    one
+    two
+    three…
     ---
     one
     two
@@ -311,7 +366,9 @@ fn thumbnails_fit_after_basic_footer_rows_and_before_extra_status() {
     composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
     let previews = crate::transcript_image::composer::ComposerImages::for_terminal(
         crate::pets::ImageProtocol::Kitty,
+        /*cell_size*/ None,
         /*previous*/ None,
+        &crate::tui::FrameRequester::test_dummy(),
     )
     .unwrap();
     let mut frames = Vec::new();
@@ -413,7 +470,7 @@ fn extension_status_paints_with_the_current_theme_at_the_same_width() {
         r#"{"type":"text","props":{"color":"primary"},"children":["λ"]}"#
             .parse()
             .unwrap();
-    composer.set_status_line(Some(FooterContent::from(content)));
+    composer.set_status_line(Some(StatusLine::from(content)));
     let previous = current_syntax_theme();
     let colors = [1, 2].map(|index| {
         let mut theme = previous.clone();
@@ -449,7 +506,7 @@ fn extension_status_paints_with_the_current_theme_at_the_same_width() {
 fn extension_status_keeps_its_rows_when_effort_changes() {
     let mut composer = composer();
     let tree: crate::ui_tree::UiTree = r#""one\ntwo\nthree""#.parse().unwrap();
-    composer.set_status_line(Some(FooterContent::from(tree)));
+    composer.set_status_line(Some(StatusLine::from(tree)));
     composer.set_active_reasoning_effort_baseline(/*effort*/ None);
     composer.set_active_reasoning_effort(
         Some(&ReasoningEffort::Max),
@@ -850,7 +907,7 @@ fn oversized_goal_yields_to_an_eligible_whole_hint_with_status_disabled() {
         Some("100% context left")
     );
 
-    composer.set_context_window_pending(/*pending*/ true);
+    composer.set_context_window_hidden(/*hidden*/ true);
     composer.set_goal_status_indicator(Some(GoalStatusIndicator::Paused));
     let (text, _) = render(&composer, /*width*/ 18, /*footer*/ None);
     assert_eq!(text.lines().last().map(str::trim), Some("? for shortcuts"));
@@ -872,12 +929,15 @@ fn oversized_goal_yields_to_an_eligible_whole_hint_with_status_disabled() {
 fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
     let mut composer = composer();
     composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-    for (width, height, snapshot) in [
-        (130, None, Some("shortcut_help_above_wide")),
-        (80, None, None),
-        (40, None, Some("shortcut_help_above_narrow")),
-        (80, Some(12), None),
+    for (width, height, extra_prompt_rows, snapshot) in [
+        (130, None, 0, Some("shortcut_help_above_wide")),
+        (40, None, 0, Some("shortcut_help_above_narrow")),
+        (80, Some(24), 2, Some("shortcut_help_above_80x24")),
+        (80, Some(12), 0, None),
     ] {
+        if height == Some(24) {
+            assert!(composer.handle_shortcut_view_key(KeyCode::Tab.into()));
+        }
         let (text, cursor) = render_with_height(&composer, width, /*footer*/ None, height);
         let rows: Vec<_> = text.lines().collect();
         let help_row = rows
@@ -907,7 +967,7 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
                 Some((2, prompt_row as u16))
             ),
         );
-        assert_eq!(prompt_row + 3, rows.len() - 1);
+        assert_eq!(prompt_row + 3 + extra_prompt_rows, rows.len() - 1);
         if let Some(name) = snapshot {
             insta::assert_snapshot!(name, text);
         }
@@ -1022,7 +1082,7 @@ fn status_survives_hints_feedback_and_queue() {
     composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
     let mut states = Vec::new();
     states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
-    composer.footer.mode = FooterMode::ShortcutOverlay;
+    composer.footer.mode = FooterMode::ShortcutOverlay(Default::default());
     composer.show_footer_flash("Copied selection".into(), Duration::from_secs(/*secs*/ 3));
     states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
     composer.footer.flash = None;
@@ -1113,6 +1173,11 @@ fn slash_suggestions_take_space_before_status_expands() {
     let (buf, rows) = render_status(&composer, area, options);
     assert_eq!(rows, ["one…"]);
     insta::assert_snapshot!(frame(&buf));
+
+    composer.set_status_line(Some("OK".into()));
+    let (buf, rows) = render_status(&composer, Rect::new(0, 0, 80, 5), options);
+    assert_eq!(rows, ["OK"]);
+    assert!(frame(&buf).contains("/model"));
 }
 
 #[test]

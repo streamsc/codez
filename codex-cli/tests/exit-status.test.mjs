@@ -15,6 +15,99 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 
+async function installWrapper(directory, executable) {
+  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  const platform = { darwin: "apple-darwin", win32: "pc-windows-msvc" };
+  const target = `${arch}-${platform[process.platform] ?? "unknown-linux-musl"}`;
+  const bin = path.join(directory, "vendor", target, "bin");
+  await mkdir(bin, { recursive: true });
+  if (process.platform === "win32") {
+    await copyFile(executable, path.join(bin, "codex.exe"));
+  } else {
+    await symlink(executable, path.join(bin, "codex"));
+  }
+  await mkdir(path.join(directory, "bin"));
+  await writeFile(path.join(directory, "package.json"), '{"type":"module"}');
+  const wrapper = path.join(directory, "bin", "codex.js");
+  await copyFile(new URL("../bin/codex.js", import.meta.url), wrapper);
+  return wrapper;
+}
+
+test(
+  "Windows console SIGINT lets the child finish and report its exit code",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "codex-npm-signal-"));
+    try {
+      const wrapper = await installWrapper(directory, process.execPath);
+      // Deliver SIGINT to the launcher without signaling the test runner's console.
+      const preload = path.join(directory, "interrupt.cjs");
+      await writeFile(
+        preload,
+        'process.once("message", () => { process.emit("SIGINT"); process.send("done"); });',
+      );
+      const launcher = spawn(
+        process.execPath,
+        [
+          "--require",
+          preload,
+          wrapper,
+          "-e",
+          'process.stdin.once("data", () => process.exit(17)); console.log("ready");',
+        ],
+        { stdio: ["pipe", "pipe", "inherit", "ipc"], timeout: 10_000 },
+      );
+      launcher.stdout.once("data", () => launcher.send("interrupt"));
+      launcher.once("message", () => launcher.stdin.end("finish"));
+      assert.deepEqual(await once(launcher, "exit"), [17, null]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "the npm spawn fallback strips pane credentials and forwards a second SIGTERM",
+  { skip: process.platform === "win32" },
+  async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "codex-npm-signal-"));
+    try {
+      const wrapper = await installWrapper(directory, process.execPath);
+      const preload = path.join(directory, "fallback.cjs");
+      await writeFile(preload, "process.execve = undefined;");
+      const args = [
+        "--require",
+        preload,
+        wrapper,
+        "-e",
+        `for (const name of ["OSC7577_TOKEN", "PROGRAM_RESUME_TOKEN"]) {
+           if (name in process.env) throw new Error("Spawned child inherited " + name);
+         }
+         let signals = 0;
+         process.on("SIGTERM", () => {
+           if (++signals === 2) process.exit(17);
+           console.log("received first SIGTERM");
+         });
+         setTimeout(() => process.exit(1), 5000);
+         console.log("ready");`,
+      ];
+      const child = spawn(process.execPath, args, {
+        env: {
+          ...process.env,
+          OSC7577_TOKEN: "test-pane-token-0123456789",
+          PROGRAM_RESUME_TOKEN: "test-legacy-token-0123456789",
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const acknowledgements = createInterface({ input: child.stdout });
+      acknowledgements.on("line", () => child.kill("SIGTERM"));
+      assert.deepEqual(await once(child, "exit"), [17, null]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
 test(
   "the npm wrapper preserves numeric exits and child signals",
   {
@@ -29,23 +122,12 @@ test(
     let child;
     let killTimer;
     try {
-      const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
-      const target = `${arch}-${process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl"}`;
-      const bin = path.join(directory, "vendor", target, "bin");
-      const home = path.join(directory, "home");
-      await mkdir(bin, { recursive: true });
-      await mkdir(home);
-      await mkdir(path.join(directory, "bin"));
-      await writeFile(
-        path.join(directory, "package.json"),
-        '{"type":"module"}',
-      );
-      const wrapper = path.join(directory, "bin", "codex.js");
-      await copyFile(new URL("../bin/codex.js", import.meta.url), wrapper);
-      await symlink(
+      const wrapper = await installWrapper(
+        directory,
         path.resolve(process.env.CODEX_TEST_BINARY),
-        path.join(bin, "codex"),
       );
+      const home = path.join(directory, "home");
+      await mkdir(home);
       const env = { ...process.env, CODEX_HOME: home, CODEX_SQLITE_HOME: home };
 
       // A normal CLI argument error must retain its numeric exit status.

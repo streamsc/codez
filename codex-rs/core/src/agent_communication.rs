@@ -5,7 +5,9 @@ use codex_extension_api::ExtensionData;
 use codex_extension_api::MessageLifecycleContributor;
 use codex_extension_api::MessageLifecycleInput;
 use codex_protocol::ThreadId;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InterAgentCommunication;
+use codex_tool_call_id::ToolCallId;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -14,6 +16,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 pub(crate) static PENDING_MAILBOX_MESSAGES: codex_diagnostics::Gauge =
     codex_diagnostics::Gauge::new("core.mailbox.pending");
@@ -24,25 +28,29 @@ const AGENT_COMMUNICATION_TARGET: &str = "codex_otel.agent_communication";
 pub(crate) enum AgentCommunicationKind {
     Spawn,
     Message,
+    /// A V3 worker's ordinary message to its parent can be its only report.
+    ParentMessage,
     Followup,
     Result,
+    CompletionWatcher,
 }
 
 impl AgentCommunicationKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Spawn => "spawn",
-            Self::Message => "message",
+            Self::Message | Self::ParentMessage => "message",
             Self::Followup => "followup",
-            Self::Result => "result",
+            Self::Result | Self::CompletionWatcher => "result",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentCommunicationContext {
-    kind: AgentCommunicationKind,
+    pub(crate) kind: AgentCommunicationKind,
     pub(crate) sender_thread_id: ThreadId,
+    pub(crate) source_tool_call_id: Option<ToolCallId>,
 }
 
 impl AgentCommunicationContext {
@@ -50,6 +58,7 @@ impl AgentCommunicationContext {
         Self {
             kind,
             sender_thread_id,
+            source_tool_call_id: None,
         }
     }
 }
@@ -135,10 +144,76 @@ impl PendingAgentMessage {
         communication: InterAgentCommunication,
         delivery: Option<MessageDelivery>,
     ) -> Self {
+        // A parent report becomes outstanding only when the recipient accepts it.
+        // A rejected or cancelled submission must not block a later suspension.
+        if let Some(delivery) = &delivery
+            && delivery.kind == AgentCommunicationKind::ParentMessage
+            && let Some(publication) = &delivery.publication
+            && let Some(publication) = publication
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            && let Some(count) = publication.report_counter.take()
+        {
+            publication.result_write = Some(ResultWrite::new(&count));
+        }
         Self {
             communication,
             delivery,
         }
+    }
+
+    pub(crate) fn kind(&self) -> Option<AgentCommunicationKind> {
+        self.delivery.as_ref().map(|delivery| delivery.kind)
+    }
+
+    pub(crate) fn to_model_input_item(&self) -> ResponseItem {
+        if matches!(
+            self.kind(),
+            Some(AgentCommunicationKind::Message | AgentCommunicationKind::ParentMessage)
+        ) {
+            self.communication.to_model_input_item_as_message()
+        } else {
+            self.communication.to_model_input_item()
+        }
+    }
+
+    pub(crate) fn is_terminal_result(&self) -> bool {
+        self.kind() == Some(AgentCommunicationKind::Result)
+    }
+
+    pub(crate) fn awaits_result_write(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(MessageDelivery::awaits_result_write)
+    }
+
+    /// The interrupted turn already used the wake. Keep the report for the next turn.
+    pub(crate) fn into_unread_result(mut self) -> Option<Self> {
+        if !self.awaits_result_write() {
+            return None;
+        }
+        self.communication.trigger_turn = false;
+        Some(self)
+    }
+
+    pub(crate) fn consumed(&self, recipient: ThreadId) -> Option<ResultWrite> {
+        self.delivery.as_ref()?.consumed(recipient)
+    }
+}
+
+/// Only a confirmed append releases a tracked report. Dropping this receipt
+/// leaves the write outstanding, so an ambiguous handoff fails.
+pub(crate) struct ResultWrite(Arc<AtomicUsize>);
+
+impl ResultWrite {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+
+    pub(crate) fn confirm(self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -146,39 +221,79 @@ impl PendingAgentMessage {
 struct MessagePublication {
     input: MessageLifecycleInput,
     observers: Box<[Arc<dyn MessageLifecycleContributor>]>,
+    result_write: Option<ResultWrite>,
+    report_counter: Option<Arc<AtomicUsize>>,
 }
 
 /// Clones follow one logical delivery through queues and share its consumption state.
 #[derive(Clone)]
-pub(crate) struct MessageDelivery(Arc<Mutex<Option<MessagePublication>>>);
+pub(crate) struct MessageDelivery {
+    kind: AgentCommunicationKind,
+    pub(crate) source_tool_call_id: Option<ToolCallId>,
+    publication: Option<Arc<Mutex<Option<MessagePublication>>>>,
+}
 
 impl MessageDelivery {
     pub(crate) fn publish(
-        sender: ThreadId,
+        context: &AgentCommunicationContext,
         observers: &[Arc<dyn MessageLifecycleContributor>],
+        unconfirmed_results: Option<&Arc<AtomicUsize>>,
     ) -> Self {
+        let mut delivery = Self {
+            kind: context.kind,
+            source_tool_call_id: context.source_tool_call_id.clone(),
+            publication: None,
+        };
+        if observers.is_empty() && unconfirmed_results.is_none() {
+            return delivery;
+        }
         let input = MessageLifecycleInput {
-            sender,
+            sender: context.sender_thread_id,
             data: ExtensionData::new(uuid::Uuid::now_v7().to_string()),
         };
         for observer in observers {
             observer.on_publish(&input);
         }
+        let (result_write, report_counter) =
+            if context.kind == AgentCommunicationKind::ParentMessage {
+                (None, unconfirmed_results.cloned())
+            } else {
+                (unconfirmed_results.map(ResultWrite::new), None)
+            };
         let publication = MessagePublication {
             input,
             observers: observers.into(),
+            result_write,
+            report_counter,
         };
-        Self(Arc::new(Mutex::new(Some(publication))))
+        delivery.publication = Some(Arc::new(Mutex::new(Some(publication))));
+        delivery
     }
 
-    /// Commit this delivery and release its publication state, even if clones remain.
-    pub(crate) fn consumed(&self, recipient: ThreadId) {
-        let publication = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(publication) = publication {
-            for observer in &publication.observers {
-                observer.on_consumed(&publication.input, recipient);
-            }
+    pub(crate) fn awaits_result_write(&self) -> bool {
+        self.publication.as_ref().is_some_and(|publication| {
+            publication
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|publication| {
+                    publication.result_write.is_some() || publication.report_counter.is_some()
+                })
+        })
+    }
+
+    /// The first consumer owns both the publication hooks and the write receipt.
+    pub(crate) fn consumed(&self, recipient: ThreadId) -> Option<ResultWrite> {
+        let publication = self
+            .publication
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        for observer in &publication.observers {
+            observer.on_consumed(&publication.input, recipient);
         }
+        publication.result_write
     }
 }
 

@@ -9,6 +9,8 @@ use codex_connectors::AppToolPolicyEvaluator;
 use codex_connectors::AppToolPolicyInput;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpBinding;
+use codex_mcp::McpServerExposure;
+use codex_mcp::ResolvedMcpCatalog;
 use codex_mcp::ToolInfo as McpToolInfo;
 use codex_mcp::tool_is_model_visible;
 use codex_tools::ToolExposure;
@@ -20,19 +22,15 @@ const MAX_AGENT_PLUGIN_MCP_SPEC_BYTES: usize = 8_000;
 const MAX_AGENT_PLUGIN_MCP_TOTAL_BYTES: usize = 64_000;
 
 use crate::config::Config;
+use crate::search_mcp::check_web_run_policy;
+use crate::search_mcp::is_registered_web_run;
 use crate::tools::handlers::McpHandler;
 use crate::tools::handlers::McpHandlerDefinition;
 use crate::tools::registry::ToolRegistry;
 
 #[derive(Default)]
 pub(crate) struct McpHandlerCache {
-    handlers: Mutex<HashMap<ToolName, CachedMcpHandler>>,
-}
-
-struct CachedMcpHandler {
-    agent_plugin: bool,
-    schema_max_bytes: Option<NonZeroUsize>,
-    handler: Arc<McpHandler>,
+    handlers: Mutex<HashMap<ToolName, Arc<McpHandler>>>,
 }
 
 /// Shares definitions for already-shared catalogs without keeping completed sessions alive.
@@ -55,6 +53,7 @@ impl SharedMcpDefinitions {
         tool: &McpToolInfo,
         agent_plugin: bool,
         schema_max_bytes: Option<NonZeroUsize>,
+        exposure: McpServerExposure,
     ) -> Result<Arc<McpHandlerDefinition>, serde_json::Error> {
         let key = McpDefinitionKey {
             // A live definition owns this Arc. The address only selects a candidate;
@@ -72,7 +71,7 @@ impl SharedMcpDefinitions {
             .get(&key)
             .and_then(Weak::upgrade);
         if let Some(existing) =
-            existing.filter(|definition| definition.matches(tool, agent_plugin, budget))
+            existing.filter(|definition| definition.matches(tool, agent_plugin, budget, exposure))
         {
             return Ok(existing);
         }
@@ -82,6 +81,7 @@ impl SharedMcpDefinitions {
             tool.clone(),
             agent_plugin,
             budget,
+            exposure,
         )?);
         let mut definitions = self
             .definitions
@@ -90,7 +90,7 @@ impl SharedMcpDefinitions {
         let current = definitions.get(&key).and_then(Weak::upgrade);
         let winner = current
             .as_ref()
-            .filter(|current| current.matches(tool, agent_plugin, budget))
+            .filter(|current| current.matches(tool, agent_plugin, budget, exposure))
             .cloned();
         if winner.is_none() {
             definitions.insert(key, Arc::downgrade(&definition));
@@ -139,7 +139,7 @@ fn append_mcp_tools(
     apps_enabled: bool,
     mcp_server_catalog: &codex_mcp::ResolvedMcpCatalog,
     search_tool_enabled: bool,
-    handlers: &mut HashMap<ToolName, CachedMcpHandler>,
+    handlers: &mut HashMap<ToolName, Arc<McpHandler>>,
     shared_definitions: &SharedMcpDefinitions,
     registry: &mut ToolRegistry,
 ) -> HashSet<ToolName> {
@@ -152,7 +152,7 @@ fn append_mcp_tools(
     // Keep regular MCP tools first; Apps tools also require connector and policy checks.
     let non_app_tools = filter_non_codex_apps_mcp_tools_only(all_mcp_tools);
     let app_tools = apps_enabled
-        .then(|| filter_codex_apps_mcp_tools(all_mcp_tools, config))
+        .then(|| filter_codex_apps_mcp_tools(all_mcp_tools, config, mcp_server_catalog))
         .into_iter()
         .flatten();
     let exposure = if search_tool_enabled {
@@ -165,18 +165,21 @@ fn append_mcp_tools(
     let mut pruned_shared_definitions = false;
     for tool in non_app_tools.chain(app_tools) {
         let tool_name = tool.canonical_tool_name();
-        let server = mcp_server_catalog.server(&tool.server_name);
+        let server = mcp_server_catalog.server(tool.server_key());
         let agent_plugin = server.is_some_and(|server| server.source().is_agent_plugin());
         let tool_input_schema_max_bytes =
             server.and_then(|server| server.config().tool_input_schema_max_bytes);
         // Handlers contain immutable tool metadata, not a connection or authorization snapshot.
         // Preserve their identity across equivalent bindings so the search index can also be reused.
         let handler = if let Some(cached) = handlers.get(&tool_name).filter(|cached| {
-            cached.handler.tool_info() == tool
-                && cached.agent_plugin == agent_plugin
-                && cached.schema_max_bytes == tool_input_schema_max_bytes
+            cached.definition.matches(
+                tool,
+                agent_plugin,
+                tool_input_schema_max_bytes.map(NonZeroUsize::get),
+                mcp_server_catalog.exposure(),
+            )
         }) {
-            Arc::clone(&cached.handler)
+            Arc::clone(cached)
         } else {
             handlers.remove(&tool_name);
             if !pruned_shared_definitions {
@@ -190,7 +193,12 @@ fn append_mcp_tools(
                 pruned_shared_definitions = true;
             }
             let handler = shared_definitions
-                .get_or_create(tool, agent_plugin, tool_input_schema_max_bytes)
+                .get_or_create(
+                    tool,
+                    agent_plugin,
+                    tool_input_schema_max_bytes,
+                    mcp_server_catalog.exposure(),
+                )
                 .map(McpHandler::from_definition);
 
             let handler = match handler {
@@ -200,14 +208,7 @@ fn append_mcp_tools(
                     continue;
                 }
             };
-            handlers.insert(
-                tool_name.clone(),
-                CachedMcpHandler {
-                    agent_plugin,
-                    schema_max_bytes: tool_input_schema_max_bytes,
-                    handler: Arc::clone(&handler),
-                },
-            );
+            handlers.insert(tool_name.clone(), Arc::clone(&handler));
             handler
         };
 
@@ -243,18 +244,19 @@ fn filter_non_codex_apps_mcp_tools_only(
     mcp_tools: &[McpToolInfo],
 ) -> impl Iterator<Item = &McpToolInfo> + '_ {
     mcp_tools.iter().filter(|tool| {
-        tool.server_name != CODEX_APPS_MCP_SERVER_NAME && tool_is_model_visible(tool)
+        tool.server_name() != CODEX_APPS_MCP_SERVER_NAME && tool_is_model_visible(tool)
     })
 }
 
-pub(crate) fn filter_codex_apps_mcp_tools<'a>(
+fn filter_codex_apps_mcp_tools<'a>(
     mcp_tools: &'a [McpToolInfo],
     config: &'a Config,
+    mcp_server_catalog: &'a ResolvedMcpCatalog,
 ) -> impl Iterator<Item = &'a McpToolInfo> + 'a {
     let app_tool_policy = AppToolPolicyEvaluator::new(&config.config_layer_stack);
 
     mcp_tools.iter().filter(move |tool| {
-        if tool.server_name != CODEX_APPS_MCP_SERVER_NAME {
+        if tool.server_name() != CODEX_APPS_MCP_SERVER_NAME {
             return false;
         }
         if !tool_is_model_visible(tool) {
@@ -263,6 +265,9 @@ pub(crate) fn filter_codex_apps_mcp_tools<'a>(
         let Some(connector_id) = tool.connector_id.as_deref() else {
             return false;
         };
+        if is_search_web_run(tool, mcp_server_catalog) && !should_expose_web_run(config) {
+            return false;
+        }
         let annotations = tool.tool.annotations.as_ref();
         app_tool_policy
             .policy(AppToolPolicyInput {
@@ -275,6 +280,19 @@ pub(crate) fn filter_codex_apps_mcp_tools<'a>(
             })
             .enabled
     })
+}
+
+pub(crate) fn is_search_web_run(tool: &McpToolInfo, catalog: &ResolvedMcpCatalog) -> bool {
+    is_registered_web_run(tool)
+        && catalog.server(tool.server_key()).is_some_and(|server| {
+            server
+                .source()
+                .is_host_owned_apps(server.name(), server.config())
+        })
+}
+
+fn should_expose_web_run(config: &Config) -> bool {
+    check_web_run_policy(config).is_ok()
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ use crate::app::session_lifecycle::ThreadAttachPresentation;
 use crate::app::tests::session_lifecycle_requests::recorded_params;
 use crate::app::tests::session_lifecycle_requests::start_recording_remote_app_server;
 use crate::app_event::RecapTrigger;
+use crate::temporary_structured_request::TemporaryThreadKind;
 use codex_app_server_client::AppServerClient;
 use codex_model_provider_info::ModelProviderInfo;
 use core_test_support::responses;
@@ -36,7 +37,7 @@ fn render_chat_widget(app: &App) -> String {
 }
 
 async fn prepare_eligible_recap(app: &mut App, thread_id: ThreadId) {
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.transcript_cells
         .push(Arc::new(crate::history_cell::UserHistoryCell {
             message: "Finish the recap implementation".to_string(),
@@ -232,7 +233,7 @@ async fn manual_recap_works_when_auto_recap_disabled() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     app.local_settings.tui.auto_recap = false;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.transcript_cells
         .push(Arc::new(crate::history_cell::UserHistoryCell {
             message: "Summarize this conversation".to_string(),
@@ -284,7 +285,7 @@ async fn manual_recap_works_when_auto_recap_disabled() -> Result<()> {
     app.handle_event(&mut tui, &mut app_server, started_event)
         .await?;
 
-    assert_eq!(app.temporary_structured_requests.len(), 1);
+    assert_eq!(app.threads.temporary_structured_requests.len(), 1);
     assert!(
         app.handle_generated_recap(
             request,
@@ -431,7 +432,7 @@ async fn auto_recap_opt_out_blocks_requests_and_cleans_up_pending_start() -> Res
         recorded_params(&requests, "turn/start"),
         Vec::<Value>::new()
     );
-    assert!(app.temporary_structured_requests.is_empty());
+    assert!(app.threads.temporary_structured_requests.is_empty());
     app_server.shutdown().await?;
     proxy.await??;
     insta::assert_snapshot!(
@@ -493,7 +494,7 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
 
     let config = app.chat_widget.config_ref();
     let options = crate::temporary_structured_request::TemporaryStructuredThreadOptions {
-        thread_source: codex_app_server_protocol::ThreadSource::Feature("system".to_string()),
+        kind: TemporaryThreadKind::Recap,
         model: app.chat_widget.current_model().to_string(),
         model_provider: config.model_provider_id.clone(),
         cwd: config.cwd.display().to_string(),
@@ -509,10 +510,12 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
     .await?;
     let thread_id = ThreadId::from_string(&response.thread.id)?;
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-    app.temporary_structured_requests.insert(thread_id, sender);
+    app.threads
+        .temporary_structured_requests
+        .insert(thread_id, (TemporaryThreadKind::Recap, sender));
     // Even if a hidden thread reaches visible routing, it must not prompt.
     app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     for request in [
         exec_approval_request(thread_id, "turn", "item", /*approval_id*/ None),
         request_user_input_request(thread_id, "turn", "item"),
@@ -523,10 +526,30 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
         )
         .await;
         assert!(
-            !app.pending_app_server_requests
+            !app.threads
+                .pending_app_server_requests
                 .contains_server_request(&request)
         );
     }
+
+    // A managed policy can also cause an ephemeral title to ask for input.
+    // Its request stays unanswered and never enters the visible chat.
+    let title_id = ThreadId::new();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    app.threads
+        .temporary_structured_requests
+        .insert(title_id, (TemporaryThreadKind::Title, sender));
+    let question = request_user_input_request(title_id, "title-turn", "question");
+    app.handle_app_server_event(
+        &app_server,
+        codex_app_server_client::AppServerEvent::ServerRequest(Box::new(question.clone())),
+    )
+    .await;
+    assert!(
+        !app.threads
+            .pending_app_server_requests
+            .contains_server_request(&question)
+    );
 
     let starts = recorded_params(&requests, "thread/start");
     assert_eq!(starts.len(), 1);
@@ -599,8 +622,7 @@ async fn recap_check_rejects_a_running_turn() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
     prepare_eligible_recap(&mut app, thread_id).await;
-    app.chat_widget
-        .handle_thread_session(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.configure_test_thread(thread_id);
     app.chat_widget.handle_server_notification(
         turn_started_notification(thread_id, "active-turn"),
         /*replay_kind*/ None,

@@ -2,12 +2,14 @@
 
 use super::*;
 use codex_core::CodexThread;
+use codex_guardian_context::ContextBudgeting;
 use pretty_assertions::assert_eq;
 
 async fn root_messages(thread: &CodexThread) -> Vec<GuardianRootMessage> {
     thread
         .guardian_root_snapshot()
         .await
+        .expect("read root snapshot")
         .expect("worker root snapshot")
         .messages
         .into_iter()
@@ -61,6 +63,7 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         })
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
+            config.guardian_sync_elastic_budget = None;
             for feature in [
                 Feature::Collab,
                 Feature::MultiAgentV2,
@@ -89,26 +92,25 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         .await?;
     let root = test.session_configured.thread_id;
     let mut created = test.thread_manager.subscribe_thread_created();
-    // Allow the setup handoffs. Match the trailing native evidence output so
+    // Match the handoff output just before the closing approval marker so
     // historical calls cannot swallow the final command's separate denial.
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/v1/responses"))
         .and(|request: &wiremock::Request| {
             request_body(request).is_some_and(|body| {
+                let Some([.., output, closing]) = body["input"].as_array().map(Vec::as_slice) else {
+                    return false;
+                };
                 body["client_metadata"]["x-openai-subagent"] == "guardian"
-                    && body["input"]
-                        .as_array()
-                        .and_then(|items| items.last())
-                        .is_some_and(|item| {
-                            item["type"] == "function_call_output"
-                                && matches!(
-                                    item["call_id"].as_str(),
-                                    Some(
-                                        "spawn-alpha" | "spawn-leaf" | "spawn-beta" | "send-alpha"
-                                            | "followup-alpha"
-                                    )
-                                )
-                        })
+                    && closing["role"] == "user"
+                    && closing["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with(">>> APPROVAL REQUEST END"))
+                    && output["type"] == "function_call_output"
+                    && matches!(
+                        output["call_id"].as_str(),
+                        Some("spawn-alpha" | "spawn-leaf" | "spawn-beta" | "send-alpha" | "followup-alpha")
+                    )
             })
         })
         .respond_with(sse_response(sse(vec![
@@ -298,6 +300,31 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         GuardianRootMessage::User("Check the deployment status.".to_owned()),
     ]);
     assert_eq!(root_messages(&beta).await, beta_messages);
+    let evidence = test.codex.capture_guardian_root_evidence().await?;
+    let evidence: codex_core::GuardianRootEvidence =
+        serde_json::from_slice(&serde_json::to_vec(&evidence)?)?;
+    for (path, worker) in [("/root/alpha/leaf", &leaf), ("/root/beta", &beta)] {
+        let mut projected = evidence.project(&AgentPath::try_from(path).expect("worker path"))?;
+        assert_eq!(
+            projected.authorization_version.root_runtime_id.take(),
+            Some(test.codex.agent_tree_id().into_bytes())
+        );
+        let mut native = worker
+            .guardian_root_snapshot()
+            .await?
+            .expect("worker snapshot");
+        // Request sources compare by identity. Compare their elastic output separately.
+        let elastic = |snapshot: &mut GuardianRootSnapshot| {
+            snapshot
+                .request_candidates
+                .take()
+                .expect("request candidates")
+                .prepare(ContextBudgeting::Elastic)
+                .messages
+        };
+        assert_eq!(elastic(&mut projected), elastic(&mut native));
+        assert_eq!(projected, native);
+    }
     assert!(
         review
             .single_request()
@@ -331,6 +358,8 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
 
     // An old ID-less checkpoint stores an excerpt beside the original legacy backup.
     // The worker must receive one capped copy and preserve both evidence gaps.
+    const ANSWER_REPETITIONS: usize = 200;
+    let large_answer = "Only if conditions hold. ".repeat(ANSWER_REPETITIONS);
     let original = "Never publish project details. ".repeat(200);
     let excerpt = codex_guardian_context::truncate_text(&original, /*max_tokens*/ 900);
     let history = serde_json::from_value(json!([{"type":"compacted", "payload": {
@@ -341,13 +370,29 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
             "user_messages":[{"turn_id":"", "text":excerpt, "complete":false}],
             "user_messages_incomplete":true, "incomplete":false,
             "verified_answers":[{"turn_id":"large", "call_id":"large", "questions":[{
-                "question":"Publish?", "answer":"Only if conditions hold. ".repeat(200)
+                "question":"Publish?", "answer":large_answer.clone()
             }]}]
         }
     }}]))?;
     test.codex =
         crate::suite::guardian_checkpoint_migration::resume(&test, &test.codex, history).await?;
-    let snapshot = leaf.guardian_root_snapshot().await.expect("migrated root");
+    let snapshot = leaf
+        .guardian_root_snapshot()
+        .await
+        .expect("read root snapshot")
+        .expect("migrated root");
+    let originals = snapshot
+        .request_candidates
+        .as_ref()
+        .expect("root originals");
+    assert!(
+        originals
+            .prepare(ContextBudgeting::Elastic)
+            .messages
+            .contains(&GuardianRootMessage::UserInput(format!(
+                "assistant: Publish?\nuser: {large_answer}\n"
+            )))
+    );
     assert_eq!(
         (
             snapshot.messages,

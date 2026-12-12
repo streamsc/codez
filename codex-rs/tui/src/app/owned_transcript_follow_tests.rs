@@ -29,6 +29,7 @@ async fn follow_control_click_preserves_draft_caret_and_composer_geometry() -> R
                         thread_id: ThreadId::new().to_string(),
                         turn: codex_app_server_protocol::Turn {
                             id: "turn".into(),
+                            client_turn_id: None,
                             root_turn_id: None,
                             items_view: codex_app_server_protocol::TurnItemsView::Full,
                             items: Vec::new(),
@@ -57,15 +58,11 @@ async fn follow_control_click_preserves_draft_caret_and_composer_geometry() -> R
                 ),
             );
         }
-        app.transcript_view
-            .scroll(&app.transcript_cells, /*rows*/ -10);
+        app.scroll_transcript(/*rows*/ -10);
         tui.screen_size_for_event(&TuiEvent::Resize(size))?;
         app.render_owned_transcript(&mut tui, size)?;
         let scrolled_cursor = tui.terminal.last_known_cursor_pos;
-        assert_eq!(
-            (scrolled_cursor.x, scrolled_cursor.y + u16::from(!running)),
-            (cursor.x, cursor.y)
-        );
+        assert_eq!(scrolled_cursor, cursor);
         let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
         let scrolled = super::tests::buffer_text(buffer);
         let first_row = scrolled.lines().next().expect("visible transcript row");
@@ -192,6 +189,44 @@ async fn follow_control_click_preserves_draft_caret_and_composer_geometry() -> R
                     super::tests::buffer_text(buffer)
                 ));
             }
+
+            for id in 1..=6 {
+                app.transcript_cells
+                    .push(Arc::new(crate::history_cell::new_web_search_call(
+                        format!("lookup-{id}"),
+                        format!("field note {id}"),
+                        codex_app_server_protocol::WebSearchAction::Other,
+                    )));
+            }
+            let size = Size::new(/*width*/ 80, /*height*/ 16);
+            tui.screen_size_for_event(&TuiEvent::Resize(size))?;
+            app.render_owned_transcript(&mut tui, size)?;
+            for key in [KeyCode::F(4), KeyCode::Enter] {
+                let thread_view = app.thread_views.current_mut();
+                thread_view
+                    .transcript_view
+                    .handle_key(key.into(), &thread_view.transcript_cells);
+            }
+            app.render_owned_transcript(&mut tui, size)?;
+            app.scroll_transcript(/*rows*/ 2);
+            app.render_owned_transcript(&mut tui, size)?;
+            let thread_view = app.thread_views.current_mut();
+            thread_view
+                .transcript_view
+                .handle_key(KeyCode::Enter.into(), &thread_view.transcript_cells);
+            app.transcript_view.show_copy_feedback(
+                &Ok(crate::clipboard_copy::CopyStatus::Confirmed),
+                /*characters*/ 24,
+            );
+            app.render_owned_transcript(&mut tui, size)?;
+            let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+            let collapsed = super::tests::buffer_text(buffer);
+            assert!(collapsed.contains("6 tool calls"), "{collapsed}");
+            assert!(app.transcript_view.is_activity_focused());
+            snapshots.push(format!(
+                "Collapsed tool group with copy feedback\n{collapsed}"
+            ));
+
             insta::assert_snapshot!(
                 "running_copy_feedback_spacing",
                 crate::chatwidget::tests::helpers::normalize_working_snapshot(

@@ -461,7 +461,11 @@ async fn load_rollout_items_preserves_legacy_guardian_assessment_lines() -> std:
     assert_eq!(loaded_thread_id, Some(thread_id));
     assert_eq!(parse_errors, 0);
     assert_eq!(items.len(), 2);
-    let RolloutItem::EventMsg(EventMsg::GuardianAssessment(assessment)) = &items[1] else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::GuardianAssessment(assessment),
+        ..
+    } = &items[1]
+    else {
         panic!("expected guardian assessment rollout item");
     };
     assert_eq!(assessment.id, "guardian-1");
@@ -1029,6 +1033,82 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn first_realtime_seal_requires_directory_sync_after_ordinary_writes() -> std::io::Result<()>
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let parent = recorder.rollout_path().parent().expect("rollout directory");
+    fs::create_dir_all(parent)?;
+    // Creating and appending a file only needs write/search access to the directory.
+    let permissions = fs::metadata(parent)?.permissions();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o300))?;
+    recorder
+        .record_canonical_items(&[agent_message_item("typed")])
+        .await?;
+    let ordinary_flush = recorder.flush().await;
+    fs::set_permissions(parent, permissions)?;
+    ordinary_flush?;
+
+    let record = RolloutItem::RealtimeItem(codex_protocol::realtime::RealtimeItem {
+        id: "opening".to_string(),
+        realtime_session_id: "voice".to_string(),
+        observed_at_ms: Some(1),
+        content: codex_protocol::realtime::RealtimeItemContent::RealtimeSessionStarted,
+    });
+    recorder.record_canonical_items(&[record]).await?;
+    // The open file still accepts writes. Only the directory barrier can see this failure.
+    let moved = home.path().join("moved");
+    fs::rename(parent, &moved)?;
+    assert_eq!(
+        recorder.flush().await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    fs::rename(moved, parent)?;
+    recorder.flush().await?;
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn creation_meta_is_ready_only_after_the_first_line_is_flushed() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let mut state = RolloutWriterState::deferred(
+        home.path().join("rollout.jsonl"),
+        SessionMeta {
+            cwd: home.path().to_path_buf(),
+            ..Default::default()
+        },
+        /*writer_lock*/ None,
+    );
+    let task = Arc::clone(&state.writer_task);
+    let flushed = task.creation_meta_flushed.as_ref().expect("new rollout");
+
+    state.ensure_writer_open().await?;
+    assert!(!flushed.load(Ordering::Acquire));
+
+    state.write_session_meta_if_needed().await?;
+    assert!(flushed.load(Ordering::Acquire));
+    crate::read_session_meta_line(&state.rollout_path).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn writer_state_retries_write_error_before_reporting_flush_success() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
@@ -1036,10 +1116,14 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
     File::create(&rollout_path)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
+        writer_task: Arc::default(),
         writer: Some(JsonlWriter {
             file: tokio::fs::File::from_std(read_only_file),
         }),
         deferred_creation: false,
+        realtime_sync_pending: false,
+        #[cfg(unix)]
+        directories_to_sync: Vec::new(),
         pending_items: Vec::new(),
         meta: None,
         cwd: home.path().to_path_buf(),

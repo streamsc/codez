@@ -13,6 +13,7 @@ use crate::hook_runtime::run_permission_request_hooks;
 use crate::mcp_tool_call::request_mcp_tool_user_approval;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::NetworkApprovalTurn;
+use crate::session::command_approval::CommandApproval;
 use crate::session::session::Session;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::runtimes::apply_patch::ApplyPatchApprovalKey;
@@ -120,6 +121,8 @@ pub(crate) enum ApprovalAction {
         id: String,
         environment_id: String,
         server: String,
+        #[serde(skip_serializing)]
+        server_key: codex_mcp::McpServerKey,
         tool_name: String,
         arguments: Option<serde_json::Value>,
         connector_id: Option<String>,
@@ -478,7 +481,7 @@ pub(crate) struct ApprovalResolution {
 }
 
 impl ApprovalResolution {
-    pub(super) fn user(decision: ReviewDecision) -> Self {
+    pub(crate) fn user(decision: ReviewDecision) -> Self {
         Self {
             decision,
             source: ApprovalResolutionSource::User,
@@ -549,16 +552,17 @@ impl Session {
         self: &Arc<Self>,
         action: ApprovalAction,
         ctx: ApprovalContext,
+        command_approval: Option<&mut CommandApproval>,
     ) -> ApprovalResult {
         self.request_approval_with_user_prompt(
             &action,
             &ctx,
-            self.request_user_approval(&action, &ctx),
+            self.request_user_approval(&action, &ctx, command_approval),
         )
         .await
     }
 
-    pub(super) async fn request_approval_with_user_prompt(
+    pub(crate) async fn request_approval_with_user_prompt(
         self: &Arc<Self>,
         action: &ApprovalAction,
         ctx: &ApprovalContext,
@@ -597,6 +601,8 @@ impl Session {
 
         // Hook denials always win. Managed checkpoints require a person even
         // when a hook allows the action or the session uses automatic review.
+        let needs_verdict = ctx.requires_human_approval()
+            || (ctx.strict_auto_review && ctx.review_context.encrypted_mcp_call.is_some());
         let mut resolution = match run_permission_request_hooks(
             self,
             &ctx.review_context,
@@ -606,13 +612,11 @@ impl Session {
         )
         .await
         {
-            Some(PermissionRequestDecision::Allow) if !ctx.requires_human_approval() => {
-                ApprovalResolution {
-                    decision: ReviewDecision::Approved,
-                    source: ApprovalResolutionSource::Hook,
-                    cancellation_reason: None,
-                }
-            }
+            Some(PermissionRequestDecision::Allow) if !needs_verdict => ApprovalResolution {
+                decision: ReviewDecision::Approved,
+                source: ApprovalResolutionSource::Hook,
+                cancellation_reason: None,
+            },
             Some(PermissionRequestDecision::Deny { message }) => ApprovalResolution {
                 decision: ReviewDecision::denied(message),
                 source: ApprovalResolutionSource::Hook,
@@ -730,7 +734,7 @@ impl Session {
             plugin_attribution_override: None,
             approval_request_source: GuardianApprovalRequestSource::MainTurn,
             external_cancel: ctx.cancellation_token.clone(),
-            require_synchronous_review: false,
+            require_synchronous_review: context.encrypted_mcp_call.is_some(),
         };
         if ctx.cancellation_token.is_some() {
             spawn_approval_decision(
@@ -783,9 +787,10 @@ impl Session {
     }
 
     pub(super) async fn request_user_approval(
-        &self,
+        self: &Arc<Self>,
         action: &ApprovalAction,
         ctx: &ApprovalContext,
+        command_approval: Option<&mut CommandApproval>,
     ) -> ApprovalResolution {
         let decision = match action {
             ApprovalAction::ExecCommand {
@@ -803,6 +808,11 @@ impl Session {
                     .or_else(|| ctx.approval_reason.clone())
                     .or_else(|| justification.clone());
                 let human_once = ctx.requires_human_approval();
+                let environment = ctx
+                    .review_context
+                    .environments()
+                    .turn_environments()
+                    .find(|environment| environment.selection.environment_id == *environment_id);
                 let request = || async {
                     self.request_command_approval(
                         ctx.review_context.turn(),
@@ -839,7 +849,9 @@ impl Session {
                                 ReviewDecision::Abort,
                             ]
                         }),
-                        /*plugin_attribution_override*/ None,
+                        environment
+                            .filter(|_| !human_once && ctx.network_approval_context.is_none()),
+                        command_approval,
                     )
                     .await
                 };
@@ -847,11 +859,7 @@ impl Session {
                     request().await
                 } else {
                     let tool_name = "unified_exec";
-                    let policy_fingerprint = ctx
-                        .review_context
-                        .environments()
-                        .turn_environments()
-                        .find(|environment| environment.selection.environment_id == *environment_id)
+                    let policy_fingerprint = environment
                         .and_then(|environment| environment.config().exec_policy.as_ref())
                         .map(codex_execpolicy::RequirementsExecPolicy::fingerprint);
                     let cache_keys = action
@@ -892,7 +900,8 @@ impl Session {
                     /*proposed_execpolicy_amendment*/ None,
                     additional_permissions.clone(),
                     Some(vec![ReviewDecision::Approved, ReviewDecision::Abort]),
-                    /*plugin_attribution_override*/ None,
+                    /*command_environment*/ None,
+                    command_approval,
                 )
                 .await
             }
@@ -941,6 +950,7 @@ impl Session {
                     ctx.review_context.turn(),
                     &ctx.call_id,
                     action,
+                    /*allow_conversation_grant*/ false,
                 )
                 .await;
             }
@@ -968,7 +978,8 @@ impl Session {
                     /*proposed_execpolicy_amendment*/ None,
                     /*additional_permissions*/ None,
                     /*available_decisions*/ None,
-                    /*plugin_attribution_override*/ None,
+                    /*command_environment*/ None,
+                    command_approval,
                 )
                 .await
             }

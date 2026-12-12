@@ -151,7 +151,7 @@ async fn prompt_tools_are_consistent_across_requests(
         .model_messages
         .as_mut()
         .expect("bundled model messages")
-        .instructions_template = Some(MODEL_BASE_INSTRUCTIONS.to_string());
+        .instructions_template = Some(MODEL_BASE_INSTRUCTIONS.into());
     // Supply model instructions without making them an explicit config catalog override.
     let models_manager = Arc::new(StaticModelsManager::new(
         /*auth_manager*/ None,
@@ -272,9 +272,9 @@ async fn prompt_tools_are_consistent_across_requests(
         expected_tools_names.push("update_plan");
     }
     expected_tools_names.extend([
-        "request_user_input",
         "apply_patch",
         "view_image",
+        "list_agent_models",
         "tool_search",
         "web_search",
     ]);
@@ -869,7 +869,7 @@ async fn per_turn_overrides_keep_cached_prefix_and_key_constant() -> anyhow::Res
         "role": "developer",
         "content": [{
             "type": "input_text",
-            "text": "<tools>\nRemoved deferred tool namespaces:\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
+            "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
         }]
     }));
     expected_body2.push(expected_user_message_2);
@@ -916,7 +916,7 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
 
     let default_cwd = config.cwd.clone();
     let default_approval_policy = config.permissions.approval_policy.value();
-    let default_sandbox_policy = &config.legacy_sandbox_policy();
+    let default_permission_profile = config.permissions.effective_permission_profile();
     let default_model = session_configured.model;
     let default_effort = config.model_reasoning_effort.clone();
     let default_summary = config.model_reasoning_summary;
@@ -930,7 +930,7 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
             .with_thread_settings(ThreadSettingsOverrides {
                 environments: Some(local_requests(default_cwd.clone())),
                 approval_policy: Some(default_approval_policy),
-                sandbox_policy: Some(default_sandbox_policy.clone()),
+                permission_profile: Some(default_permission_profile.clone()),
                 summary: Some(default_summary.unwrap_or(ReasoningSummary::Auto)),
                 collaboration_mode: Some(CollaborationMode {
                     mode: ModeKind::Default,
@@ -955,7 +955,7 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
             .with_thread_settings(ThreadSettingsOverrides {
                 environments: Some(local_requests(default_cwd.clone())),
                 approval_policy: Some(default_approval_policy),
-                sandbox_policy: Some(default_sandbox_policy.clone()),
+                permission_profile: Some(default_permission_profile.clone()),
                 summary: Some(default_summary.unwrap_or(ReasoningSummary::Auto)),
                 collaboration_mode: Some(CollaborationMode {
                     mode: ModeKind::Default,
@@ -1053,7 +1053,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
 
     let default_cwd = config.cwd.clone();
     let default_approval_policy = config.permissions.approval_policy.value();
-    let default_sandbox_policy = &config.legacy_sandbox_policy();
+    let default_permission_profile = config.permissions.effective_permission_profile();
     let default_model = session_configured.model;
     let default_effort = config.model_reasoning_effort.clone();
     let default_summary = config.model_reasoning_summary;
@@ -1067,7 +1067,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
             .with_thread_settings(ThreadSettingsOverrides {
                 environments: Some(local_requests(default_cwd.clone())),
                 approval_policy: Some(default_approval_policy),
-                sandbox_policy: Some(default_sandbox_policy.clone()),
+                permission_profile: Some(default_permission_profile.clone()),
                 summary: Some(default_summary.unwrap_or(ReasoningSummary::Auto)),
                 collaboration_mode: Some(CollaborationMode {
                     mode: ModeKind::Default,
@@ -1188,7 +1188,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
             "role": "developer",
             "content": [{
                 "type": "input_text",
-                "text": "<tools>\nRemoved deferred tool namespaces:\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
+                "text": "<tools>\nRemoved deferred tool namespaces:\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\nNo deferred tool namespaces remain.\n</tools>"
             }]
         }),
         expected_user_message_2,

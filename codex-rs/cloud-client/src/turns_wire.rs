@@ -1,4 +1,4 @@
-//! Native text/image submission and interruption envelopes; omitted settings inherit thread config.
+//! Native message submission and interruption envelopes; omitted settings inherit thread config.
 use prost::Message;
 
 #[derive(Clone, Message)]
@@ -11,6 +11,8 @@ pub(super) struct AddRequest {
     pub input: Option<Input>,
     #[prost(string, optional, tag = "12")]
     pub model: Option<String>,
+    #[prost(message, optional, tag = "20")]
+    pub service_tier: Option<crate::activation_wire::NullableString>,
     #[prost(string, tag = "23")]
     pub thread_id: String,
     #[prost(string, optional, tag = "25")]
@@ -46,6 +48,13 @@ pub(super) enum Value {
     Skill(Vec<u8>),
     #[prost(bytes, tag = "7")]
     Mention(Vec<u8>),
+}
+#[derive(Clone, Message)]
+pub(super) struct Mention {
+    #[prost(string, optional, tag = "1")]
+    pub name: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub path: Option<String>,
 }
 #[derive(Clone, Message)]
 pub(super) struct Text {

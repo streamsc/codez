@@ -43,13 +43,23 @@ pub(crate) fn select_handlers_for_matcher_inputs(
     event_name: HookEventName,
     matcher_inputs: &[&str],
 ) -> Vec<ConfiguredHandler> {
+    matching_handlers(handlers, event_name, matcher_inputs)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn matching_handlers<'a>(
+    handlers: &'a [ConfiguredHandler],
+    event_name: HookEventName,
+    matcher_inputs: &[&str],
+) -> impl Iterator<Item = &'a ConfiguredHandler> {
     // Check each configured handler once, even when several compatibility names
     // match the same regex. A hook like `apply_patch|Write|Edit` should run a
     // single time for one tool call, not once per matching alias.
     handlers
         .iter()
-        .filter(|handler| handler.event_name == event_name)
-        .filter(|handler| match event_name {
+        .filter(move |handler| handler.event_name == event_name)
+        .filter(move |handler| match event_name {
             HookEventName::PreToolUse
             | HookEventName::PermissionRequest
             | HookEventName::PostToolUse
@@ -73,8 +83,6 @@ pub(crate) fn select_handlers_for_matcher_inputs(
             | HookEventName::Stop
             | HookEventName::Interrupt => true,
         })
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
@@ -129,6 +137,34 @@ pub(crate) async fn execute_handlers_with_metadata<T: 'static>(
     metadata: Option<&Map<String, Value>>,
     parse: fn(&ConfiguredHandler, HandlerRunResult, Option<String>) -> ParsedHandler<T>,
 ) -> Vec<ParsedHandler<T>> {
+    execute_handlers_with_progress(
+        engine,
+        handlers,
+        input,
+        cwd,
+        turn_id,
+        metadata,
+        parse,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_handlers_with_progress<T: 'static>(
+    engine: &ClaudeHooksEngine,
+    handlers: Vec<ConfiguredHandler>,
+    input: &Value,
+    cwd: &Path,
+    turn_id: Option<String>,
+    metadata: Option<&Map<String, Value>>,
+    parse: impl Fn(&ConfiguredHandler, HandlerRunResult, Option<String>) -> ParsedHandler<T>
+    + Copy
+    + Send
+    + Sync
+    + 'static,
+    mut on_completed: impl FnMut(&HookCompletedEvent) + Send,
+) -> Vec<ParsedHandler<T>> {
     let mut executor_handlers = Vec::new();
     let mut pending = FuturesUnordered::new();
     for (configured_order, handler) in handlers.into_iter().enumerate() {
@@ -139,7 +175,7 @@ pub(crate) async fn execute_handlers_with_metadata<T: 'static>(
             executor_handlers.push(handler);
             continue;
         }
-        let event_input = handler.source_path.event_input(input);
+        let event_input = handler.event_input(input);
         if handler.execution_mode() == HookExecutionMode::Async {
             engine.command_runtime.schedule_async_hook(
                 engine.clone(),
@@ -169,6 +205,7 @@ pub(crate) async fn execute_handlers_with_metadata<T: 'static>(
         should_block |= parsed.completed.run.status == HookRunStatus::Blocked;
         parsed.completion_order = completion_order;
         completion_order += 1;
+        on_completed(&parsed.completed);
         completed.push((configured_order, parsed));
     }
     completed.sort_by_key(|(configured_order, _)| *configured_order);
@@ -176,7 +213,7 @@ pub(crate) async fn execute_handlers_with_metadata<T: 'static>(
     if should_stop || !should_block {
         for handler in executor_handlers {
             let task_engine = engine.clone();
-            let event_input = input.clone();
+            let event_input = handler.event_input(input).into_owned();
             let cwd = cwd.to_path_buf();
             let metadata = metadata.cloned();
             engine.command_runtime.schedule_async_task(async move {
@@ -225,6 +262,7 @@ pub(super) async fn execute_handler(
             server,
             tool,
             input,
+            ..
         } => {
             run_mcp_tool(
                 engine.mcp_executor.as_ref(),
@@ -382,6 +420,7 @@ mod tests {
                 .map(|pattern| crate::engine::HookMatcher::new(pattern).expect("valid matcher")),
             timeout_sec: 5,
             status_message: None,
+            on_failure: Default::default(),
             additional_context_limit: Default::default(),
             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: HookSource::User,

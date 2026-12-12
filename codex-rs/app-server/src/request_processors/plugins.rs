@@ -3,11 +3,13 @@ use super::config_processor::reload_user_config;
 use super::*;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
+use codex_analytics::PluginEventMetadata;
 use codex_analytics::PluginInstallSource;
 use codex_app_server_protocol::PluginAvailability;
 use codex_app_server_protocol::PluginSharePrincipalRole;
 use codex_app_server_protocol::PluginShareTargetRole;
 use codex_config::types::McpServerConfig;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_config::types::PluginsConfigToml;
 use codex_core::McpRefreshReason;
 use codex_core_plugins::OPENAI_CURATED_MARKETPLACE_NAME;
@@ -30,6 +32,7 @@ use codex_core_plugins::remote::RemotePluginCatalogCacheMode;
 use codex_core_plugins::remote::RemotePluginScope;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
 use codex_core_plugins::remote::validate_remote_plugin_id;
+use codex_core_plugins::remote_bundle::PluginInstallTelemetry;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
 use codex_mcp::McpOAuthLoginSupport;
 use codex_mcp::McpRuntimeContext;
@@ -613,7 +616,6 @@ impl PluginRequestProcessor {
             include_global_remote && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
         let remote_plugin_service_config =
             remote_plugin_service_config(&self.thread_manager, &config)?;
-        let plugin_policy = &config.plugins;
         let remote_catalog_cache_mode = if force_refetch {
             RemotePluginCatalogCacheMode::ForceRefetch
         } else {
@@ -689,6 +691,7 @@ impl PluginRequestProcessor {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        let mut remote_marketplaces = Vec::new();
         // TODO(remote plugins): Remove this once remote plugins are ready and vertical plugins are
         // served directly from the normal remote catalog.
         if include_vertical && !config.features.enabled(Feature::RemotePlugin) {
@@ -702,10 +705,7 @@ impl PluginRequestProcessor {
             .map(|outcome| outcome.marketplace)
             {
                 Ok(Some(remote_marketplace)) => {
-                    data.push(remote_marketplace_to_info(
-                        remote_marketplace,
-                        plugin_policy,
-                    ));
+                    remote_marketplaces.push(remote_marketplace);
                 }
                 Ok(None) => {}
                 Err(RemotePluginCatalogError::UnsupportedAuthMode) => {}
@@ -763,13 +763,7 @@ impl PluginRequestProcessor {
             match outcome {
                 Ok(outcome) => {
                     remote_catalog_cache_refresh_scopes = outcome.catalog_cache_refresh_scopes;
-                    for remote_marketplace in outcome
-                        .marketplaces
-                        .into_iter()
-                        .map(|marketplace| remote_marketplace_to_info(marketplace, plugin_policy))
-                    {
-                        data.push(remote_marketplace);
-                    }
+                    remote_marketplaces.extend(outcome.marketplaces);
                 }
                 Err(
                     err @ (RemotePluginCatalogError::AuthRequired
@@ -815,6 +809,10 @@ impl PluginRequestProcessor {
             );
         }
 
+        data.extend(
+            self.convert_remote_marketplaces(remote_marketplaces, &config.plugins)
+                .await?,
+        );
         let featured_plugin_ids = if data.iter().any(|marketplace| {
             marketplace.name == OPENAI_CURATED_MARKETPLACE_NAME
                 || marketplace.name == REMOTE_GLOBAL_MARKETPLACE_NAME
@@ -892,14 +890,17 @@ impl PluginRequestProcessor {
             .await?;
 
         if context.global_config.plugins_enabled {
-            data.extend(
-                self.load_remote_installed_plugins(
+            let remote_marketplaces = self
+                .load_remote_installed_plugins(
                     plugins_manager,
                     &context.global_config,
                     &remote_installed_plugin_visible_marketplaces,
                     auth.as_ref(),
                 )
-                .await,
+                .await;
+            data.extend(
+                self.convert_remote_marketplaces(remote_marketplaces, &config.plugins)
+                    .await?,
             );
         }
         filter_openai_curated_installed_conflicts(&mut data, use_remote_global_catalog);
@@ -908,6 +909,43 @@ impl PluginRequestProcessor {
             marketplaces: data,
             marketplace_load_errors,
         })
+    }
+
+    /// Build remote plugin responses on a blocking task, where installed packages can be read.
+    async fn convert_remote_plugins<T>(
+        &self,
+        plugin_policy: &PluginsConfigToml,
+        convert: impl FnOnce(&codex_core_plugins::PluginsManager, &PluginsConfigToml) -> T
+        + Send
+        + 'static,
+    ) -> Result<T, JSONRPCErrorError>
+    where
+        T: Send + 'static,
+    {
+        let manager = self.thread_manager.plugins_manager();
+        let plugin_policy = plugin_policy.clone();
+        tokio::task::spawn_blocking(move || convert(&manager, &plugin_policy))
+            .await
+            .map_err(|err| {
+                internal_error(format!("failed to resolve local plugin versions: {err}"))
+            })
+    }
+
+    async fn convert_remote_marketplaces(
+        &self,
+        marketplaces: Vec<RemoteMarketplace>,
+        plugin_policy: &PluginsConfigToml,
+    ) -> Result<Vec<PluginMarketplaceEntry>, JSONRPCErrorError> {
+        if marketplaces.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.convert_remote_plugins(plugin_policy, move |manager, policy| {
+            marketplaces
+                .into_iter()
+                .map(|marketplace| remote_marketplace_to_info(marketplace, policy, manager))
+                .collect()
+        })
+        .await
     }
 
     async fn load_local_installed_and_suggested_plugins(
@@ -995,8 +1033,7 @@ impl PluginRequestProcessor {
         plugins_input: &codex_core_plugins::PluginsConfigInput,
         visible_marketplaces: &[&str],
         auth: Option<&CodexAuth>,
-    ) -> Vec<PluginMarketplaceEntry> {
-        let plugin_policy = &plugins_input.plugins;
+    ) -> Vec<RemoteMarketplace> {
         let remote_marketplaces = if let Some(remote_marketplaces) = plugins_manager
             .build_remote_installed_plugin_marketplaces_from_cache(visible_marketplaces)
         {
@@ -1013,10 +1050,7 @@ impl PluginRequestProcessor {
         };
 
         match remote_marketplaces {
-            Ok(remote_marketplaces) => remote_marketplaces
-                .into_iter()
-                .map(|marketplace| remote_marketplace_to_info(marketplace, plugin_policy))
-                .collect(),
+            Ok(remote_marketplaces) => remote_marketplaces,
             Err(
                 RemotePluginCatalogError::AuthRequired
                 | RemotePluginCatalogError::UnsupportedAuthMode,
@@ -1195,10 +1229,7 @@ impl PluginRequestProcessor {
                         .plugin
                         .hooks
                         .into_iter()
-                        .map(|hook| codex_app_server_protocol::PluginHookSummary {
-                            key: hook.key,
-                            event_name: hook.event_name.into(),
-                        })
+                        .map(plugin_hook_summary_to_info)
                         .collect(),
                     apps: app_summaries,
                     app_templates: Vec::new(),
@@ -1244,8 +1275,10 @@ impl PluginRequestProcessor {
                     &app_category_by_id,
                 )
                 .await;
-                let plugin_policy = &config.plugins;
-                remote_plugin_detail_to_info(remote_detail, app_summaries, plugin_policy)
+                self.convert_remote_plugins(&config.plugins, move |manager, policy| {
+                    remote_plugin_detail_to_info(remote_detail, app_summaries, policy, manager)
+                })
+                .await?
             }
         };
 
@@ -1414,27 +1447,31 @@ impl PluginRequestProcessor {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
         let remote_plugin_service_config =
             remote_plugin_service_config(&self.thread_manager, &config)?;
-        let plugin_policy = &config.plugins;
-        let data = codex_core_plugins::remote::list_remote_plugin_shares(
+        let shares = codex_core_plugins::remote::list_remote_plugin_shares(
             &remote_plugin_service_config,
             auth.as_ref(),
             config.codex_home.as_path(),
         )
         .await
-        .map_err(|err| remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin shares"))?
-        .into_iter()
-        .map(|summary| {
-            let RemoteCatalogPluginShareSummary {
-                summary,
-                local_plugin_path,
-            } = summary;
-            let plugin = remote_plugin_summary_to_info(summary, plugin_policy);
-            PluginShareListItem {
-                plugin,
-                local_plugin_path,
-            }
-        })
-        .collect();
+        .map_err(|err| remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin shares"))?;
+        if shares.is_empty() {
+            return Ok(PluginShareListResponse { data: Vec::new() });
+        }
+        let data = self
+            .convert_remote_plugins(&config.plugins, move |manager, policy| {
+                shares
+                    .into_iter()
+                    .map(|share| PluginShareListItem {
+                        plugin: installed_remote_plugin_summary_to_info(
+                            share.summary,
+                            policy,
+                            manager,
+                        ),
+                        local_plugin_path: share.local_plugin_path,
+                    })
+                    .collect()
+            })
+            .await?;
         Ok(PluginShareListResponse { data })
     }
 
@@ -1666,35 +1703,47 @@ impl PluginRequestProcessor {
                     RemotePluginOperationErrorKind::Catalog { source, .. } => Some((
                         remote_plugin_catalog_error_type(source),
                         source.sub_error_type(),
+                        PluginInstallTelemetry::default(),
                     )),
-                    RemotePluginOperationErrorKind::Bundle(source) => Some((
-                        remote_plugin_bundle_install_error_type(source),
-                        source.sub_error_type(),
-                    )),
+                    RemotePluginOperationErrorKind::Bundle { source, .. } => {
+                        Some(remote_plugin_bundle_install_failure(source))
+                    }
                     RemotePluginOperationErrorKind::DisabledByAdmin(_) => Some((
                         "remote_plugin_not_available",
                         Some("disabled_by_admin".to_string()),
+                        PluginInstallTelemetry::default(),
                     )),
                     RemotePluginOperationErrorKind::NotAvailable(_) => Some((
                         "remote_plugin_not_available",
                         Some("install_policy_not_available".to_string()),
+                        PluginInstallTelemetry::default(),
                     )),
                     RemotePluginOperationErrorKind::Sync { .. }
                     | RemotePluginOperationErrorKind::InvalidRequest(_)
                     | RemotePluginOperationErrorKind::Internal(_) => None,
                 };
-                if let Some((error_type, sub_error_type)) = classification {
+                if let Some((error_type, sub_error_type, install_telemetry)) = classification {
                     let marketplace = err
                         .plugin_id
                         .as_ref()
                         .map(|id| id.marketplace_name.as_str())
                         .unwrap_or(&remote_marketplace_name);
-                    self.track_plugin_install_failed_for_remote_plugin(
+                    let catalog_plugin_id = match err.kind.as_ref() {
+                        RemotePluginOperationErrorKind::Bundle {
+                            catalog_plugin_id, ..
+                        } => Some(catalog_plugin_id.as_str()),
+                        _ => None,
+                    };
+                    let remote_plugin_id = PluginInstallTelemetry::remote_plugin_id(
                         &remote_plugin_id,
+                        catalog_plugin_id,
+                    );
+                    self.track_plugin_install_failed_for_remote_plugin(
+                        remote_plugin_id,
                         marketplace,
                         err.plugin_id.as_ref(),
-                        error_type,
-                        sub_error_type,
+                        (error_type, sub_error_type),
+                        install_telemetry,
                         err.to_string(),
                     );
                 }
@@ -1709,11 +1758,19 @@ impl PluginRequestProcessor {
             .plugins_manager()
             .telemetry_metadata_for_installed_plugin_with_remote_id(
                 &result.plugin_id,
-                &remote_plugin_id,
+                PluginInstallTelemetry::remote_plugin_id(
+                    &remote_plugin_id,
+                    Some(&remote_detail.summary.remote_plugin_id),
+                ),
             )
             .await;
         self.analytics_events_client
-            .track_plugin_installed(plugin_metadata);
+            .track_plugin_installed(PluginEventMetadata {
+                plugin: plugin_metadata,
+                install_telemetry: PluginInstallTelemetry::installed(
+                    installation.archive_verification,
+                ),
+            });
 
         let config = match self.load_latest_config(/*fallback_cwd*/ None).await {
             Ok(mut reloaded_config) => {
@@ -1807,8 +1864,8 @@ impl PluginRequestProcessor {
         remote_plugin_id: &str,
         marketplace_name: &str,
         plugin_id: Option<&PluginId>,
-        error_type: &'static str,
-        sub_error_type: Option<String>,
+        (error_type, sub_error_type): (&'static str, Option<String>),
+        install_telemetry: PluginInstallTelemetry,
         error_message: String,
     ) {
         tracing::warn!(
@@ -1831,7 +1888,10 @@ impl PluginRequestProcessor {
             }
         };
         self.analytics_events_client.track_plugin_install_failed(
-            plugin,
+            PluginEventMetadata {
+                plugin,
+                install_telemetry,
+            },
             PluginInstallSource::Manual,
             error_type.to_string(),
             sub_error_type,
@@ -1919,6 +1979,9 @@ impl PluginRequestProcessor {
         mut plugin_mcp_servers: HashMap<String, McpServerConfig>,
         redirect_mode: StreamableHttpRedirectMode,
     ) {
+        if config.mcp_oauth_credentials_store_mode == OAuthCredentialsStoreMode::Disabled {
+            return;
+        }
         let plugin_id = plugin_id.as_key();
         config.apply_plugin_mcp_server_requirements(&plugin_id, &mut plugin_mcp_servers);
         let runtime_context = McpRuntimeContext::new(
@@ -2282,6 +2345,7 @@ fn plugin_app_category_by_id_from_value(value: &serde_json::Value) -> HashMap<St
 fn remote_marketplace_to_info(
     marketplace: RemoteMarketplace,
     plugin_policy: &PluginsConfigToml,
+    manager: &codex_core_plugins::PluginsManager,
 ) -> PluginMarketplaceEntry {
     PluginMarketplaceEntry {
         name: marketplace.name,
@@ -2292,21 +2356,35 @@ fn remote_marketplace_to_info(
         plugins: marketplace
             .plugins
             .into_iter()
-            .map(|summary| remote_plugin_summary_to_info(summary, plugin_policy))
+            .map(|summary| installed_remote_plugin_summary_to_info(summary, plugin_policy, manager))
             .collect(),
     }
+}
+
+fn installed_remote_plugin_summary_to_info(
+    summary: RemoteCatalogPluginSummary,
+    plugin_policy: &PluginsConfigToml,
+    manager: &codex_core_plugins::PluginsManager,
+) -> PluginSummary {
+    let local_version = if summary.installed {
+        manager.local_remote_plugin_version(&summary.id, &summary.remote_plugin_id)
+    } else {
+        None
+    };
+    remote_plugin_summary_to_info(summary, plugin_policy, local_version)
 }
 
 fn remote_plugin_summary_to_info(
     summary: RemoteCatalogPluginSummary,
     plugin_policy: &PluginsConfigToml,
+    local_version: Option<String>,
 ) -> PluginSummary {
     let enabled = summary.enabled && plugin_policy.allows_plugin(&summary.id);
     PluginSummary {
         id: summary.id,
         remote_plugin_id: Some(summary.remote_plugin_id),
         version: summary.version,
-        local_version: summary.local_version,
+        local_version,
         name: summary.name,
         share_context: summary
             .share_context
@@ -2367,12 +2445,27 @@ fn remote_plugin_share_discoverability_to_info(
     }
 }
 
+fn plugin_hook_summary_to_info(
+    hook: codex_core_plugins::PluginHookSummary,
+) -> codex_app_server_protocol::PluginHookSummary {
+    codex_app_server_protocol::PluginHookSummary {
+        key: hook.key,
+        event_name: hook.event_name.into(),
+    }
+}
+
 fn remote_plugin_detail_to_info(
     detail: RemoteCatalogPluginDetail,
     apps: Vec<AppSummary>,
     plugin_policy: &PluginsConfigToml,
+    manager: &codex_core_plugins::PluginsManager,
 ) -> PluginDetail {
-    let summary = remote_plugin_summary_to_info(detail.summary, plugin_policy);
+    let (local_version, hooks) = if detail.summary.installed {
+        manager.local_remote_plugin_details(&detail.summary.id, &detail.summary.remote_plugin_id)
+    } else {
+        (None, Vec::new())
+    };
+    let summary = remote_plugin_summary_to_info(detail.summary, plugin_policy, local_version);
     let app_templates = detail
         .app_templates
         .into_iter()
@@ -2428,7 +2521,7 @@ fn remote_plugin_detail_to_info(
         description: detail.description,
         skills,
         onboarding_skill,
-        hooks: Vec::new(),
+        hooks: hooks.into_iter().map(plugin_hook_summary_to_info).collect(),
         apps,
         app_templates,
         mcp_servers: detail.mcp_servers,
@@ -2470,8 +2563,10 @@ fn remote_plugin_catalog_error_type(err: &RemotePluginCatalogError) -> &'static 
     }
 }
 
-fn remote_plugin_bundle_install_error_type(err: &RemotePluginBundleInstallError) -> &'static str {
-    match err {
+fn remote_plugin_bundle_install_failure(
+    err: &RemotePluginBundleInstallError,
+) -> (&'static str, Option<String>, PluginInstallTelemetry) {
+    let error_type = match err {
         RemotePluginBundleInstallError::MissingReleaseVersion { .. } => {
             "remote_bundle_missing_release_version"
         }
@@ -2497,13 +2592,25 @@ fn remote_plugin_bundle_install_error_type(err: &RemotePluginBundleInstallError)
         RemotePluginBundleInstallError::UnsupportedBundleDownloadFinalUrl { .. } => {
             "remote_bundle_unsupported_download_final_url"
         }
+        RemotePluginBundleInstallError::ArchiveVerification {
+            plugin_release_id,
+            source,
+            ..
+        } => {
+            return PluginInstallTelemetry::archive_failed(*source, plugin_release_id.clone());
+        }
         RemotePluginBundleInstallError::ExtractedBundleTooLarge { .. } => {
             "remote_bundle_extracted_too_large"
         }
         RemotePluginBundleInstallError::Io { .. } => "remote_bundle_io",
         RemotePluginBundleInstallError::InvalidBundle(_) => "remote_bundle_invalid_bundle",
         RemotePluginBundleInstallError::Store(_) => "remote_bundle_store",
-    }
+    };
+    (
+        error_type,
+        err.sub_error_type(),
+        PluginInstallTelemetry::default(),
+    )
 }
 
 fn remote_plugin_catalog_error_to_jsonrpc(
@@ -2551,7 +2658,7 @@ fn remote_plugin_operation_error_to_jsonrpc(err: RemotePluginOperationError) -> 
         RemotePluginOperationErrorKind::Catalog { context, source } => {
             remote_plugin_catalog_error_to_jsonrpc(source, context)
         }
-        RemotePluginOperationErrorKind::Bundle(source) => {
+        RemotePluginOperationErrorKind::Bundle { source, .. } => {
             remote_plugin_bundle_install_error_to_jsonrpc(source)
         }
         RemotePluginOperationErrorKind::Sync { context, source } => {

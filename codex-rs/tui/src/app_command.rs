@@ -20,34 +20,35 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
+use codex_utils_path_uri::PathUri;
 use serde::Serialize;
 use serde::Serializer;
 use serde_json::Value;
 
 /// Keeps ICE credentials out of command diagnostics and session recordings.
-/// Convert back to a string only when sending the offer to app-server signaling.
+/// Convert back to a string only at the media signaling boundary.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RealtimeOfferSdp(String);
+pub(crate) struct RealtimeSdp(String);
 
-impl From<String> for RealtimeOfferSdp {
+impl From<String> for RealtimeSdp {
     fn from(value: String) -> Self {
         Self(value)
     }
 }
 
-impl From<RealtimeOfferSdp> for String {
-    fn from(value: RealtimeOfferSdp) -> Self {
+impl From<RealtimeSdp> for String {
+    fn from(value: RealtimeSdp) -> Self {
         value.0
     }
 }
 
-impl fmt::Debug for RealtimeOfferSdp {
+impl fmt::Debug for RealtimeSdp {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("<redacted>")
     }
 }
 
-impl Serialize for RealtimeOfferSdp {
+impl Serialize for RealtimeSdp {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -113,7 +114,8 @@ pub(crate) enum AppCommand {
     CleanBackgroundTerminals,
     RealtimeConversationStart {
         thread_id: ThreadId,
-        offer_sdp: RealtimeOfferSdp,
+        attempt_id: u64,
+        offer_sdp: RealtimeSdp,
     },
     RealtimeConversationStop {
         thread_id: ThreadId,
@@ -178,16 +180,16 @@ pub(crate) enum AppCommand {
         response: UserVerificationResponse,
     },
     UserInputAnswer {
-        id: String,
+        id: AppServerRequestId,
         response: ToolRequestUserInputResponse,
     },
     RequestPermissionsResponse {
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     },
     ReloadUserConfig,
     ListSkills {
-        cwds: Vec<PathBuf>,
+        cwd: PathUri,
         force_reload: bool,
     },
     Compact,
@@ -224,6 +226,15 @@ pub(crate) struct UserVerificationFailure {
 }
 
 impl AppCommand {
+    pub(crate) fn realtime_thread_id(&self) -> Option<ThreadId> {
+        match self {
+            Self::RealtimeConversationStart { thread_id, .. }
+            | Self::RealtimeConversationStop { thread_id }
+            | Self::RealtimeConversationSpeech { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn interrupt() -> Self {
         Self::Interrupt
     }
@@ -341,12 +352,15 @@ impl AppCommand {
         }
     }
 
-    pub(crate) fn user_input_answer(id: String, response: ToolRequestUserInputResponse) -> Self {
+    pub(crate) fn user_input_answer(
+        id: AppServerRequestId,
+        response: ToolRequestUserInputResponse,
+    ) -> Self {
         Self::UserInputAnswer { id, response }
     }
 
     pub(crate) fn request_permissions_response(
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     ) -> Self {
         Self::RequestPermissionsResponse { id, response }
@@ -356,8 +370,8 @@ impl AppCommand {
         Self::ReloadUserConfig
     }
 
-    pub(crate) fn list_skills(cwds: Vec<PathBuf>, force_reload: bool) -> Self {
-        Self::ListSkills { cwds, force_reload }
+    pub(crate) fn list_skills(cwd: PathUri, force_reload: bool) -> Self {
+        Self::ListSkills { cwd, force_reload }
     }
 
     pub(crate) fn compact() -> Self {

@@ -12,10 +12,10 @@ use codex_core::ConfigRefreshOutcome;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::Op;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
+use core_test_support::AnswerPrompt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::recorded_apps_tool_calls;
 use core_test_support::responses::ev_assistant_message;
@@ -152,6 +152,7 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
     test.codex
         .call_mcp_tool(
             "plugin_tools",
+            /*environment_id*/ None,
             "calendar_list_events",
             /*arguments*/ None,
             /*meta*/ None,
@@ -206,9 +207,9 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
         ConfigRefreshOutcome::Published
     );
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -216,7 +217,7 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -227,6 +228,7 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
         test.codex
             .call_mcp_tool(
                 "plugin_tools",
+                /*environment_id*/ None,
                 "calendar_list_events",
                 /*arguments*/ None,
                 /*meta*/ None,
@@ -239,6 +241,7 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
     test.codex
         .call_mcp_tool(
             "hook_observer",
+            /*environment_id*/ None,
             "calendar_list_events",
             /*arguments*/ None,
             /*meta*/ None,
@@ -273,6 +276,7 @@ async fn native_stop_hook_uses_plugin_policy_refreshed_during_turn(
         test.codex
             .call_mcp_tool(
                 "plugin_tools",
+                /*environment_id*/ None,
                 "calendar_list_events",
                 /*arguments*/ None,
                 /*meta*/ None,

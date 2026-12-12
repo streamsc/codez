@@ -23,19 +23,26 @@ use retained_instructions::RetainedUserInstructionsSection;
 use sender_user_messages::SenderUserMessagesSection;
 use transcript::ConversationTranscriptSection;
 
+mod audio_transcripts;
 mod native_tool_call;
+mod subagent_reply;
+pub use subagent_reply::is_encrypted_subagent_reply;
+pub use subagent_reply::subagent_reply_output;
 
 pub use action::ActionPresentation;
+pub use action::EnclosingCall;
 pub use action::PlannedAction;
 pub use action::PlannedActionKind;
 pub use action::action_for_review;
+pub use audio_transcripts::AudioTranscript;
+pub use authorization::CachedApprovalContext;
+pub use authorization::GuardianAuthorizationVersion;
 pub use authorization::GuardianRootMessage;
 pub use authorization::RootConversationContent;
 pub use preparation::root::RootAssistantCandidate;
 pub use preparation::root::RootAssistantContent;
 pub use preparation::root::RootConversationCandidates;
 pub use preparation::root::RootConversationInput;
-pub use preparation::root::RootConversationSource;
 pub use preparation::root::RootDeliveredMessage;
 pub use preparation::root::RootMessageCandidate;
 pub use preparation::root::RootRetainedAssistant;
@@ -48,6 +55,7 @@ pub use entry::TranscriptContent;
 pub use history::TranscriptHistory;
 pub use transcript::ConversationTranscriptConfig;
 pub use transcript::ConversationTranscriptOptions;
+pub use transcript::MANUAL_APPROVAL_CONTENT_KIND;
 pub use transcript::MANUAL_APPROVAL_DEVELOPER_PREFIX;
 pub use transcript::TranscriptEntryLimits;
 pub use transcript::TranscriptRetentionConfig;
@@ -71,6 +79,7 @@ pub use retained_instructions::retained_assistant_message;
 mod action;
 mod allocation;
 pub use allocation::PreparedElasticContext;
+pub use allocation::ReservedElasticItemIds;
 mod enforcement;
 pub(crate) use enforcement::BudgetPriority;
 pub use enforcement::Budgeted;
@@ -91,6 +100,7 @@ pub use budget::SECTION_COST_BOUNDARIES;
 pub use budget::SECTION_COST_METRIC;
 pub use budget::SectionCost;
 pub use budget::effective_input_token_limit;
+pub use budget::elastic_sender_text_entry_bytes;
 pub use budget::estimate_input_tokens;
 pub use budget::estimate_input_tokens_from_serialized_len;
 pub use budget::request_token_bucket;
@@ -108,12 +118,14 @@ pub use preparation::ContextBudgeting;
 pub use preparation::ContextProfile;
 pub use preparation::SyncImagePreparer;
 pub use preparation::SyncPreparation;
+pub use preparation::prepare_async_context;
 pub use preparation::prepare_context;
 pub use preparation::prepare_sync_context_with_facts;
 pub use preparation::prepare_sync_delivery;
 pub use preparation::prepare_sync_images;
+pub use preparation::root::PreparedRootCandidates;
 pub use preparation::root::PreparedRootContext;
-pub use preparation::root::prepare_root_context;
+pub use preparation::root::prepare_root_candidates;
 mod authorization;
 mod entry;
 mod history;
@@ -140,6 +152,7 @@ pub use reviews::PreviousReviews;
 pub use reviews::RenderedReviewEvidence;
 pub use reviews::ReviewEvidence;
 pub use reviews::render_review_evidence;
+pub use truncation::TruncatedBytes;
 pub use truncation::TruncationObservation;
 mod section;
 pub use permissions::PermissionContext;
@@ -180,6 +193,9 @@ impl SectionScope {
     }
 }
 
+/// Identifies exec outputs eligible for this review's configured section budget.
+pub type SelectedExecOutputPredicate<'a> = dyn Fn(&ResponseItem) -> bool + Sync + 'a;
+
 /// Borrowed host inputs available while one Guardian context section is built.
 #[derive(Clone, Copy)]
 pub struct SectionInput<'a> {
@@ -189,11 +205,13 @@ pub struct SectionInput<'a> {
     pub history: &'a dyn SectionHistory,
     /// Evidence sources and request-time entry limits.
     pub transcript: &'a ConversationTranscriptConfig,
+    /// Supplied by the sync host when selected exec results have a configured budget.
+    pub is_selected_exec_output: Option<&'a SelectedExecOutputPredicate<'a>>,
     /// Bounded root evidence resolved by the host; empty when not applicable.
     pub root_conversation: &'a [GuardianRootMessage],
-    /// Sync originals retained until request preparation; preferred over the bounded view.
+    /// Originals retained until request preparation; preferred over the bounded view.
     pub root_conversation_candidates: Option<&'a RootConversationInput>,
-    /// Role-labeled sync answer candidates or already-bounded answers from other consumers.
+    /// Role-labeled original answer candidates or already-bounded answers from other consumers.
     pub trusted_user_answers: &'a [TrustedUserAnswer],
     /// Exact action JSON; sync composition bounds the reason and descriptions.
     pub planned_action: Option<&'a PlannedAction>,
@@ -211,6 +229,13 @@ pub struct SectionInput<'a> {
     pub node_repl: Option<&'a NodeReplContext<'a>>,
 }
 
+/// One response item with its retained provenance and host-owned metadata.
+pub type SectionHistoryItem<'a> = (
+    &'a ResponseItem,
+    Option<&'a codex_history::RetainedSource>,
+    Option<&'a codex_history::CodexHarnessMetadata>,
+);
+
 /// Supplies repeatable, zero-copy access to a host-owned conversation snapshot.
 ///
 /// Implementations return a fresh iterator for every call so independently
@@ -222,11 +247,19 @@ pub trait SectionHistory: Send + Sync {
 
     /// Original source metadata stays attached to the exact unshortened history item.
     /// Legacy providers cannot establish completeness from a message ID alone.
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
-        Box::new(self.items().map(|item| (item, None)))
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
+        Box::new(self.items().map(|item| (item, None, None)))
+    }
+
+    /// Returns an item's completed audio transcripts in recording order. The host makes
+    /// them available with the item before its first review and keeps them stable for
+    /// subsequent reviews in the same history generation.
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        _item: &'a ResponseItem,
+        _metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        Box::new(std::iter::empty())
     }
 
     /// Bounded host-owned facts from the same snapshot as the current items.
@@ -235,7 +268,7 @@ pub trait SectionHistory: Send + Sync {
     }
 
     /// Renders an original complete assistant message without request-size selection.
-    /// Sync preparation applies admission after collection; hosts preserve their fragment boundary.
+    /// Request preparation applies admission after collection; hosts preserve their fragment boundary.
     fn render_original_assistant(
         &self,
         message: &codex_history::RetainedUserMessage,
@@ -293,8 +326,8 @@ pub trait SectionContributor: Send + Sync {
 pub enum SectionError {
     /// One native message or tool-call ID identifies different evidence.
     ConflictingNativeMessage,
-    /// Configured reservations must neither overcommit nor underfill the nominal budget.
-    SectionMinimumTotalMismatch { total: u128 },
+    /// Configured reservations exceed the nominal budget.
+    SectionMinimumTotalExceeded { total: u128 },
     /// Evidence required by this contributor for the current input is missing.
     MissingRequiredEvidence { section: &'static str },
     /// A section cannot be delivered by the requested consumer.
@@ -306,9 +339,9 @@ pub enum SectionError {
 impl std::fmt::Display for SectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SectionMinimumTotalMismatch { total } => write!(
+            Self::SectionMinimumTotalExceeded { total } => write!(
                 formatter,
-                "elastic section minimums must sum to DEFAULT_MAX_INPUT_TOKENS ({DEFAULT_MAX_INPUT_TOKENS}), got {total}"
+                "elastic section minimums total {total} tokens, exceeding the limit of {DEFAULT_MAX_INPUT_TOKENS}"
             ),
             Self::ConflictingNativeMessage => {
                 formatter.write_str("conflicting native messages or tool calls share an ID")

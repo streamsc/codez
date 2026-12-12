@@ -912,7 +912,6 @@ mod tests {
     use crate::runtime::ConfigReloaderFuture;
     use crate::runtime::ConfigState;
     use crate::state::NetworkProxyConstraints;
-    use crate::state::build_config_state;
     use pretty_assertions::assert_eq;
     use rama_core::extensions::Extensions;
     use rama_core::extensions::ExtensionsMut;
@@ -951,7 +950,7 @@ mod tests {
     fn state_for_settings(network: NetworkProxyConfig) -> Arc<NetworkProxyState> {
         let config = network;
         let _mitm_config_state_guard = config.mitm.then(|| MITM_CONFIG_STATE_LOCK.lock().unwrap());
-        let state = build_config_state(
+        let state = ConfigState::new(
             config,
             NetworkProxyConstraints::default(),
             crate::Platform::native(),
@@ -1008,6 +1007,7 @@ mod tests {
             enabled: true,
             mode: NetworkMode::Limited,
             mitm: true,
+            allow_local_binding: Some(true),
             ..NetworkProxyConfig::default()
         };
         settings.set_allowed_domains(vec!["example.com".to_string()]);
@@ -1076,6 +1076,8 @@ mod tests {
             mode: NetworkMode::Full,
             mitm: true,
             credential_broker: true,
+            // This test exercises protocol detection, independently of live DNS resolution.
+            allow_local_binding: Some(true),
             ..NetworkProxyConfig::default()
         };
         settings.set_allowed_domains(vec!["api.openai.com".to_string()]);
@@ -1104,6 +1106,7 @@ mod tests {
         let mut settings = NetworkProxyConfig {
             enabled: true,
             mode: NetworkMode::Limited,
+            allow_local_binding: Some(true),
             ..NetworkProxyConfig::default()
         };
         settings.set_allowed_domains(vec!["example.com".to_string()]);
@@ -1139,6 +1142,7 @@ mod tests {
                 },
                 ..MitmHookConfig::default()
             }],
+            allow_local_binding: Some(true),
             ..NetworkProxyConfig::default()
         };
         settings.set_allowed_domains(vec!["api.github.com".to_string()]);
@@ -1171,6 +1175,7 @@ mod tests {
                 },
                 ..MitmHookConfig::default()
             }],
+            allow_local_binding: Some(true),
             ..NetworkProxyConfig::default()
         };
         settings.set_allowed_domains(vec!["api.github.com".to_string()]);

@@ -374,6 +374,7 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
             FileSystemAccessMode::Read,
         ),
         unreadable_glob_entry(r"C:\workspace\**\*.env".to_string()),
+        unreadable_glob_entry(r"C:\workspace\**\id_rsa".to_string()),
     ]);
     let prepared = policy
         .prepare_deny_read_matcher(&context, InvalidDenyReadGlobBehavior::ReturnError)
@@ -382,6 +383,16 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
     assert!(prepared.denied_roots.is_empty());
     assert!(FileSystemSandboxPolicy::matches_prepared_read_deny(
         &path("file:///c:/WORKSPACE/app/.ENV"),
+        &context,
+        &prepared,
+    ));
+    assert!(FileSystemSandboxPolicy::matches_prepared_read_deny(
+        &path("file:///C:/workspace/keys/ID_RSA"),
+        &context,
+        &prepared,
+    ));
+    assert!(!FileSystemSandboxPolicy::matches_prepared_read_deny(
+        &path("file:///C:/workspace/keys/id_rsa.pub"),
         &context,
         &prepared,
     ));
@@ -394,9 +405,30 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
     }
     assert!(!policy.can_write_path(&path("file:///C:/workspace/.codex/config"), &context));
     assert_eq!(
-        policy.metadata_write_denial(&path("file:///C:/workspace/.codex/config"), &context),
-        Some(".codex"),
+        PathAccessMatcher::new(Cow::Borrowed(&policy), context)
+            .metadata_write_denial(&path("file:///C:/workspace/.codex/config")),
+        Some(ProtectedMetadata::Codex),
     );
+}
+
+#[test]
+fn posix_deny_globs_match_literal_backslashes_on_any_host() {
+    let cwd = PathUri::parse("file:///repo").expect("executor cwd");
+    let context = FileSystemSandboxPolicyContext {
+        cwd: &cwd,
+        workspace_roots: std::slice::from_ref(&cwd),
+        user_home_dir: None,
+        temporary_directories: None,
+    };
+    let policy = default_policy_with_unreadable_glob("**/*.".to_string());
+    let matcher = ReadDenyMatcher::from_context(&policy, &context).expect("deny matcher");
+
+    // On a Windows host, globset's extension shortcut treats the end of this
+    // POSIX filename as a parent directory and misses the trailing dot.
+    let denied = PathUri::parse("file:///repo/a%5C..").expect("POSIX filename");
+    let allowed = PathUri::parse("file:///repo/a%5C.txt").expect("POSIX filename");
+    assert!(matcher.is_read_denied_uri(&denied, &context));
+    assert!(!matcher.is_read_denied_uri(&allowed, &context));
 }
 
 #[test]
@@ -832,16 +864,28 @@ fn filesystem_policy_blocks_protected_metadata_path_writes_by_default() {
     let dot_codex_config = cwd.path().join(".codex").join("config.toml");
     let dot_aws_config = cwd.path().join(".aws").join("config");
     let root = AbsolutePathBuf::from_absolute_path(cwd.path()).expect("absolute cwd");
+    let context = LocalPolicyContext::new(cwd.path()).expect("local policy context");
     let file_system_policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
         path: root.into(),
         access: FileSystemAccessMode::Write,
         missing_path_behavior: None,
     }]);
 
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_git_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_agents_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_codex_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_aws_config, cwd.path()));
+    let matching = file_system_policy
+        .prepare_local_matching(&context.as_context())
+        .expect("prepare local permissions");
+    let results = [
+        dot_git_config.as_path(),
+        dot_agents_config.as_path(),
+        dot_codex_config.as_path(),
+        dot_aws_config.as_path(),
+        cwd.path().join("ordinary.txt").as_path(),
+    ]
+    .map(|path| {
+        let path = PathUri::from_host_native_path(path).expect("native path");
+        matching.can_write_path(&path).expect("match permissions")
+    });
+    assert_eq!(results, [false, false, false, false, true]);
 
     let writable_roots = file_system_policy.get_writable_roots_with_cwd(cwd.path());
     assert_eq!(writable_roots.len(), 1);
@@ -1453,6 +1497,41 @@ fn missing_symbolic_metadata_carveouts_need_direct_runtime_enforcement() {
 }
 
 #[test]
+fn compatibility_writable_roots_preserve_the_output_only_fallback() -> io::Result<()> {
+    let temp = TempDir::new()?;
+    let root = AbsolutePathBuf::from_absolute_path(canonicalize_preserving_symlinks(temp.path())?)?;
+    let cwd = root.join("workspace");
+    let output = root.join("output");
+    std::fs::create_dir_all(output.join(".git"))?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+        output.clone().into(),
+        FileSystemAccessMode::Write,
+    )]);
+
+    let profile =
+        PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
+
+    assert_eq!(
+        compatibility_writable_roots_for_permission_profile(&profile, &cwd),
+        [
+            WritableRoot {
+                root: output.clone(),
+                read_only_subpaths: vec![output.join(".git")],
+                protected_metadata_names: Vec::new(),
+                protected_entries: Default::default(),
+            },
+            WritableRoot {
+                root: cwd.clone(),
+                read_only_subpaths: vec![cwd.join(".codex")],
+                protected_metadata_names: Vec::new(),
+                protected_entries: Default::default(),
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn root_write_with_read_only_child_is_not_full_disk_write() {
     let cwd = TempDir::new().expect("tempdir");
     let docs = AbsolutePathBuf::resolve_path_against_base("docs", cwd.path());
@@ -1748,25 +1827,26 @@ fn materialize_project_roots_with_workspace_roots_expands_exact_and_glob_entries
 }
 
 #[test]
-fn with_additional_legacy_workspace_writable_roots_protects_metadata() {
+fn workspace_write_with_extra_root_protects_metadata() {
     let temp_dir = TempDir::new().expect("tempdir");
     let extra = AbsolutePathBuf::from_absolute_path(temp_dir.path().join("extra"))
         .expect("resolve extra root");
     std::fs::create_dir_all(extra.join(".git")).expect("create .git dir");
-    let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
-        path: FileSystemPath::Special {
-            value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
-        },
-        access: FileSystemAccessMode::Write,
-        missing_path_behavior: None,
-    }]);
-
-    let actual =
-        policy.with_additional_legacy_workspace_writable_roots(std::slice::from_ref(&extra));
+    let actual = FileSystemSandboxPolicy::workspace_write(
+        std::slice::from_ref(&extra),
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    );
 
     assert_eq!(
         actual,
         FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root
+                },
+                FileSystemAccessMode::Read,
+            ),
             FileSystemSandboxEntry {
                 path: FileSystemPath::Special {
                     value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
@@ -1781,6 +1861,30 @@ fn with_additional_legacy_workspace_writable_roots_protects_metadata() {
                 access: FileSystemAccessMode::Write,
                 missing_path_behavior: None,
             },
+            FileSystemSandboxEntry::skip_missing_path(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".git".to_string())),
+                },
+                FileSystemAccessMode::Read,
+            ),
+            FileSystemSandboxEntry::skip_missing_path(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".agents".to_string())),
+                },
+                FileSystemAccessMode::Read,
+            ),
+            FileSystemSandboxEntry::skip_missing_path(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".codex".to_string())),
+                },
+                FileSystemAccessMode::Read,
+            ),
+            FileSystemSandboxEntry::skip_missing_path(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".aws".to_string())),
+                },
+                FileSystemAccessMode::Read,
+            ),
             FileSystemSandboxEntry::skip_missing_path(
                 FileSystemPath::Path {
                     path: extra.join(".git").into()
