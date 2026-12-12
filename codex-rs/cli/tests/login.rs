@@ -20,6 +20,7 @@ use codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR;
 use codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_SOURCE_ENV_VAR;
 use codex_protocol::shell_environment::OPENAI_SPIFFE_AUDIENCE_ENV_VAR;
 use codex_protocol::shell_environment::OPENAI_SPIFFE_ID_ENV_VAR;
+use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
