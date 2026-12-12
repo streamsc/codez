@@ -28,6 +28,7 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
             description: "search the workspace".to_string(),
             kind: CodeModeToolKind::Freeform,
             input_schema: Some(json!({"type": "object"})),
+            signature: Some("search(input: string): Promise<string>;".to_string()),
             input_schema_max_bytes: None,
             output_schema: Some(json!({"type": "string"})),
         }],
@@ -39,6 +40,7 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
     assert_eq!(
         execute_request("session", "execution".to_string(), request),
         Ok(grpc::ExecuteRequest {
+            catalog_revision: None,
             session_id: "session".to_string(),
             execution_id: "execution".to_string(),
             tool_call_id: "outer".to_string(),
@@ -51,6 +53,7 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
                 }),
                 description: "search the workspace".to_string(),
                 kind: grpc::ToolKind::Freeform as i32,
+                signature: Some("search(input: string): Promise<string>;".to_string()),
                 input_schema_json: Some(br#"{"type":"object"}"#.to_vec()),
                 output_schema_json: Some(br#"{"type":"string"}"#.to_vec()),
             }],
@@ -63,6 +66,7 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
 #[test]
 fn tool_call_decodes_structured_input_and_namespace() {
     let call = grpc::ToolCall {
+        heartbeat: None,
         session_id: "session".to_string(),
         execution_id: "execution".to_string(),
         cell_id: "cell".to_string(),

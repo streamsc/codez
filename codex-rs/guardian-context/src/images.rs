@@ -11,6 +11,9 @@ use crate::SectionContributor;
 use crate::SectionError;
 use crate::SectionInput;
 use crate::SectionScope;
+use crate::TruncationObservation;
+use crate::composition::SectionContent;
+use crate::composition::SectionDelivery;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
@@ -28,6 +31,7 @@ impl ComposedContext {
     /// The host supplies the reference its model will receive (for example, after resizing)
     /// and may normalize detail or reject an image. The original payload stays unchanged.
     /// Only admitted history proves delivery; images kept here are not committed yet.
+    /// Returns the number of images retained in the prompt.
     pub fn retain_new_images<'a>(
         &mut self,
         history: impl IntoIterator<Item = &'a ResponseItem>,
@@ -35,7 +39,7 @@ impl ComposedContext {
             &'image ImageReference,
             &mut Option<ImageDetail>,
         ) -> Option<Cow<'image, ImageReference>>,
-    ) {
+    ) -> usize {
         // Collect references only when an image needs checking; avoid hashing screenshot bytes.
         let retained_images = LazyCell::new(|| {
             let mut images = Vec::new();
@@ -51,12 +55,32 @@ impl ComposedContext {
             }
             images
         });
-        self.retain_images(|image, detail| {
-            let Some(prepared) = prepare(image, detail) else {
-                return false;
+        let mut image_count = 0;
+        for section in &mut self.sections {
+            let SectionDelivery::UserContent(items) = &mut section.delivery else {
+                continue;
             };
-            !retained_images.contains(&prepared.as_ref())
-        });
+            items.retain_mut(|item| {
+                let SectionContent::Other(ContentItem::InputImage { image, detail }) =
+                    &mut item.content
+                else {
+                    return true;
+                };
+                let Some(prepared) = prepare(image, detail) else {
+                    self.truncations.push(TruncationObservation {
+                        source: None,
+                        component: section.id,
+                        original_bytes: item.content.evidence_bytes(),
+                        retained_bytes: 0,
+                    });
+                    return false;
+                };
+                let retain = !retained_images.contains(&prepared.as_ref());
+                image_count += usize::from(retain);
+                retain
+            });
+        }
+        image_count
     }
 }
 

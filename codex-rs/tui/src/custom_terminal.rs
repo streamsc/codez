@@ -23,8 +23,12 @@
 // SOFTWARE.
 use std::io;
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use crossterm::cursor::MoveTo;
+use crossterm::cursor::RestorePosition;
+use crossterm::cursor::SavePosition;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::queue;
 use crossterm::style::Colored;
@@ -51,11 +55,14 @@ use ratatui::widgets::WidgetRef;
 
 mod cursor;
 
+// Panic and handoff cleanup cannot access the Terminal. Only the stdout TUI sets this flag.
+pub(crate) static STDOUT_CURSOR_STYLED: AtomicBool = AtomicBool::new(false);
+
 #[cfg(test)]
 #[path = "custom_terminal_test_support.rs"]
 pub(crate) mod test_support;
 
-fn osc8_hyperlink_parts(symbol: &str) -> Option<(&str, &str)> {
+pub(crate) fn osc8_hyperlink_parts(symbol: &str) -> Option<(&str, &str)> {
     let content = symbol.strip_prefix("\x1b]8;;")?;
     let destination_end = content.find('\x07')?;
     let destination = &content[..destination_end];
@@ -139,7 +146,8 @@ where
 {
     /// The backend used to interface with the terminal
     backend: B,
-    pub(crate) tmux_kitty_image_base: Option<u32>,
+    pub(crate) virtual_image_base: Option<u32>,
+    pub(crate) bidi_layout: bool,
     /// Holds the results of the current and previous draw calls. The two are compared at the end
     /// of each draw pass to output the necessary updates to the terminal
     buffers: [Buffer; 2],
@@ -149,6 +157,9 @@ where
     pub hidden_cursor: bool,
     /// Last cursor style sent successfully, so ordinary redraws do not repaint its repair anchor.
     last_cursor_style: Option<SetCursorStyle>,
+    /// Once we set a shape, keep the existing reset behavior even across cache invalidation.
+    cursor_style_changed: bool,
+    pub(crate) tracks_stdout_cursor: bool,
     /// Area of the viewport
     pub viewport_area: Rect,
     /// Last known size of the terminal. Used to detect if the internal buffers have to be resized.
@@ -167,17 +178,21 @@ where
     B: Backend<Error = io::Error>,
     B: Write,
 {
-    #[allow(clippy::print_stderr)]
     fn drop(&mut self) {
         // Attempt to restore the cursor state
-        if let Err(err) = self.reset_cursor_style() {
-            eprintln!("Failed to reset the cursor style: {err}");
+        if self.cursor_style_changed
+            && let Err(err) = self.reset_cursor_style()
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Failed to reset the cursor style: {err}"
+            );
         }
 
         if self.hidden_cursor
             && let Err(err) = self.show_cursor()
         {
-            eprintln!("Failed to show the cursor: {err}");
+            let _ = writeln!(io::stderr().lock(), "Failed to show the cursor: {err}");
         }
     }
 }
@@ -225,11 +240,14 @@ where
     ) -> Self {
         Self {
             backend,
-            tmux_kitty_image_base: None,
+            virtual_image_base: None,
+            bidi_layout: false,
             buffers: [Buffer::empty(Rect::ZERO), Buffer::empty(Rect::ZERO)],
             current: 0,
             hidden_cursor: false,
             last_cursor_style: None,
+            cursor_style_changed: false,
+            tracks_stdout_cursor: false,
             viewport_area: Rect::new(
                 /*x*/ 0,
                 cursor_pos.y,
@@ -254,6 +272,11 @@ where
             Self::with_screen_size_and_cursor_position(backend, screen_size, cursor_pos);
         terminal.screen_size_override = Some(screen_size);
         terminal
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_screen_size_for_test(&mut self, size: Size) {
+        self.screen_size_override = Some(size);
     }
 
     /// Get a Frame object which provides a consistent view into the terminal state for rendering.
@@ -400,77 +423,128 @@ where
         let cursor_position = frame.cursor_position;
         let cursor_style = frame.cursor_style;
         let mut images = std::mem::take(&mut frame.image_placements);
-        let first_id = if let Some(base) = self.tmux_kitty_image_base {
-            images.truncate(254); // The last two pane IDs belong to the pet and picker.
+        let first_id = if let Some(base) = self.virtual_image_base {
+            images.truncate(crate::pets::FIRST_PET_SLOT as usize);
             base
         } else {
             crate::transcript_image::FIRST_IMAGE_ID
         };
-        let changed = *retained_images != images;
-        if changed {
-            if self.tmux_kitty_image_base.is_some() && !retained_images.is_empty() {
-                // tmux retains placeholder text after Ghostty deletes the associated pixels.
-                self.invalidate_viewport();
+        let virtual_placements = self.virtual_image_base.is_some();
+        // Virtual placements retain placeholder cells, so keep their existing positional IDs and redraw
+        // behavior. Native Kitty can keep the same ID and pixels as other images change.
+        if !virtual_placements || *retained_images == images {
+            for image in &mut images {
+                if let Some(index) = retained_images.iter().position(|old| old == image) {
+                    *image = retained_images.swap_remove(index);
+                }
             }
-            // Remove old graphics before text painting, including when switching to overlays.
-            for (index, placement) in retained_images.iter().enumerate() {
-                match placement.image.protocol {
-                    crate::pets::ImageProtocol::Kitty
-                    | crate::pets::ImageProtocol::KittyLocalFile => {
-                        let id = first_id + index as u32;
-                        self.backend
-                            .write_all(crate::pets::kitty_delete_image(id).as_bytes())?;
-                    }
-                    crate::pets::ImageProtocol::Sixel => self.invalidate_viewport(),
+        } else if !retained_images.is_empty() {
+            self.invalidate_viewport();
+        }
+        let mut moved = Vec::new();
+        if !virtual_placements && crate::terminal_capabilities::images::retains_image_data() {
+            for (index, image) in images.iter_mut().enumerate() {
+                if image.terminal_id.is_none()
+                    && image.image.protocol != crate::pets::ImageProtocol::Sixel
+                    && let Some(previous) = retained_images.iter().position(|old| {
+                        std::sync::Arc::ptr_eq(&old.image, &image.image)
+                            && old.first_row == image.first_row
+                            && old.area.as_size() == image.area.as_size()
+                    })
+                {
+                    let mut old = retained_images.swap_remove(previous);
+                    old.area = image.area;
+                    *image = old;
+                    moved.push(index);
                 }
             }
         }
+        for old in retained_images.drain(..) {
+            match old.image.protocol {
+                crate::pets::ImageProtocol::Kitty | crate::pets::ImageProtocol::KittyLocalFile => {
+                    if let Some(id) = old.terminal_id {
+                        self.backend
+                            .write_all(crate::pets::kitty_delete_image(id).as_bytes())?;
+                    }
+                }
+                crate::pets::ImageProtocol::Sixel => self.invalidate_viewport(),
+            }
+        }
 
-        // Not every terminal or multiplexer hides intermediate cursor moves inside a
-        // synchronized update, especially when the frame spans multiple writes.
+        // A text clear, focus highlight, or full repaint can erase an otherwise stable image.
         let updates = diff_buffers(self.previous_buffer(), self.current_buffer());
-        // A text clear, focus highlight, or full repaint may erase an otherwise stable image.
-        let repaint_images = changed
-            || updates.iter().any(|update| {
-                images.iter().any(|placement| match update {
-                    DrawCommand::Put { x, y, .. } => placement.area.contains((*x, *y).into()),
-                    DrawCommand::ClearToEnd { x, y, .. } => {
-                        *y >= placement.area.y
-                            && *y < placement.area.bottom()
-                            && *x < placement.area.right()
+        let mut redraw = Vec::new();
+        let mut next_id = first_id;
+        for index in 0..images.len() {
+            let image = &images[index];
+            if image.terminal_id.is_none() {
+                while images
+                    .iter()
+                    .any(|other| other.terminal_id == Some(next_id))
+                {
+                    next_id += 1;
+                }
+                images[index].terminal_id = Some(next_id);
+                redraw.push(index);
+                next_id += 1;
+            } else if !moved.contains(&index)
+                && updates.iter().any(|update| match update {
+                    DrawCommand::Put { x, y, .. } => image.area.contains((*x, *y).into()),
+                    DrawCommand::ClearToEnd { x, y } => {
+                        (image.area.y..image.area.bottom()).contains(y) && *x < image.area.right()
                     }
                 })
-            });
+            {
+                redraw.push(index);
+            }
+        }
         if !updates.is_empty() && !self.hidden_cursor {
             self.hide_cursor()?;
         }
         self.flush_updates(updates)?;
-        if repaint_images {
-            *retained_images = images;
-            for (index, placement) in retained_images.iter_mut().enumerate() {
-                let id = first_id + index as u32;
-                let kitty_placement = if self.tmux_kitty_image_base.is_some() {
-                    crate::pets::KittyPlacement::Virtual(id)
-                } else {
-                    crate::pets::KittyPlacement::Cursor(id)
-                };
-                placement.file = placement
-                    .image
-                    .draw(
-                        &mut self.backend,
-                        placement.area,
-                        placement.first_row,
-                        kitty_placement,
-                    )
-                    .map_err(io::Error::other)?;
-            }
+        *retained_images = images;
+        for index in moved {
+            let image = &retained_images[index];
+            let id = image
+                .terminal_id
+                .ok_or_else(|| io::Error::other("missing terminal ID for image"))?;
+            queue!(
+                self.backend,
+                SavePosition,
+                MoveTo(image.area.x, image.area.y)
+            )?;
+            self.backend
+                .write_all(crate::pets::kitty_move_image(id, image.area).as_bytes())?;
+            queue!(self.backend, RestorePosition)?;
+        }
+        for index in redraw {
+            let placement = &mut retained_images[index];
+            let id = placement
+                .terminal_id
+                .ok_or_else(|| io::Error::other("missing terminal ID for placement"))?;
+            let kitty_placement = if virtual_placements {
+                crate::pets::KittyPlacement::Virtual(id)
+            } else {
+                crate::pets::KittyPlacement::Cursor(id)
+            };
+            placement.file = placement
+                .image
+                .draw(
+                    &mut self.backend,
+                    placement.area,
+                    placement.first_row,
+                    kitty_placement,
+                )
+                .map_err(io::Error::other)?;
         }
 
         match cursor_position {
             None if !self.hidden_cursor => self.hide_cursor()?,
             None => {}
             Some(position) => {
-                self.set_cursor_style_with_repair(cursor_style)?;
+                if self.cursor_style_changed || cursor_style != SetCursorStyle::DefaultUserShape {
+                    self.set_cursor_style_with_repair(cursor_style)?;
+                }
                 self.set_cursor_position(position)?;
                 self.show_cursor()?;
             }
@@ -479,6 +553,10 @@ where
         self.swap_buffers();
 
         Backend::flush(&mut self.backend)?;
+
+        #[cfg(test)]
+        let _ =
+            test_support::RENDERED_FRAMES.try_with(|tx| tx.send(self.previous_buffer().clone()));
 
         Ok(())
     }
@@ -499,7 +577,17 @@ where
 
     /// Sets the visible terminal cursor style.
     pub fn set_cursor_style(&mut self, style: SetCursorStyle) -> io::Result<()> {
+        let first_override =
+            !self.cursor_style_changed && style != SetCursorStyle::DefaultUserShape;
+        // Publish the first override under the same stdout lock as panic cleanup.
+        let _lock = (first_override && self.tracks_stdout_cursor).then(|| io::stdout().lock());
         queue!(self.backend, style)?;
+        if first_override {
+            self.cursor_style_changed = true;
+            if self.tracks_stdout_cursor {
+                STDOUT_CURSOR_STYLED.store(true, Ordering::Relaxed);
+            }
+        }
         self.last_cursor_style = Some(style);
         Ok(())
     }
@@ -545,7 +633,7 @@ where
     // The pet draws after the text frame. Mark its placeholder cells so the next diff
     // restores the underlying text when the sprite moves or disappears.
     pub(crate) fn mark_pet_placeholders(&mut self, request: Option<&crate::pets::AmbientPetDraw>) {
-        if self.tmux_kitty_image_base.is_some()
+        if self.virtual_image_base.is_some()
             && let Some(sprite) = request
         {
             for pos in sprite.area().intersection(self.viewport_area).positions() {
@@ -628,7 +716,7 @@ use ratatui::buffer::Cell;
 #[derive(Debug, IsVariant)]
 enum DrawCommand {
     Put { x: u16, y: u16, cell: Cell },
-    ClearToEnd { x: u16, y: u16, bg: Color },
+    ClearToEnd { x: u16, y: u16 },
 }
 
 fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
@@ -641,25 +729,23 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
         let row_end = row_start + a.area.width as usize;
         let previous_row = &a.content[row_start..row_end];
         let row = &next_buffer[row_start..row_end];
-        let bg = row.last().map(|cell| cell.bg).unwrap_or(Color::Reset);
 
-        // Scan the row to find the rightmost column that still matters: any non-space glyph,
-        // any cell whose bg differs from the row’s trailing bg, any cell with modifiers,
-        // or any cell explicitly marked for updating.
-        // Multi-width glyphs extend that region through their full displayed width.
-        // After that point the rest of the row can be cleared with a single ClearToEnd, a perf win
-        // versus emitting multiple space Put commands.
+        // Only erase a tail of blanks with the default background. Apple Terminal can
+        // lose a background applied by an erase when a later frame clears part of
+        // the row. Printed spaces keep their color when the diff skips them.
         let mut last_nonblank_column = 0usize;
         let mut column = 0usize;
         while column < row.len() {
             let cell = &row[column];
             let width = usize::from(cell.cell_width());
-            // Keep AlwaysUpdate blanks in the drawable prefix; otherwise filtering the tail
-            // would discard the repaint explicitly requested by Ratatui.
+            // A trailing clear must neither swallow a forced repaint nor erase skipped cells.
             if cell.symbol() != " "
-                || cell.bg != bg
+                || cell.bg != Color::Reset
                 || cell.modifier != Modifier::empty()
-                || cell.diff_option == CellDiffOption::AlwaysUpdate
+                || matches!(
+                    cell.diff_option,
+                    CellDiffOption::AlwaysUpdate | CellDiffOption::Skip
+                )
             {
                 last_nonblank_column = column + (width.saturating_sub(1));
             }
@@ -684,7 +770,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
                 });
             if tail_changed || wide_char_overlaps_tail {
                 let (x, y) = a.pos_of(row_start + clear_start);
-                updates.push(DrawCommand::ClearToEnd { x, y, bg });
+                updates.push(DrawCommand::ClearToEnd { x, y });
             }
         }
 
@@ -756,7 +842,7 @@ where
     for command in commands {
         let (x, y) = match &command {
             DrawCommand::Put { x, y, .. } => (x, y),
-            DrawCommand::ClearToEnd { x, y, .. } => (x, y),
+            DrawCommand::ClearToEnd { x, y } => (x, y),
         };
         let hyperlink = match &command {
             DrawCommand::Put { cell, .. } => osc8_hyperlink_parts(cell.symbol()),
@@ -800,11 +886,11 @@ where
                 let symbol = hyperlink.map_or_else(|| cell.symbol(), |(_, visible)| visible);
                 queue!(writer, Print(symbol))?;
             }
-            DrawCommand::ClearToEnd { bg: clear_bg, .. } => {
+            DrawCommand::ClearToEnd { .. } => {
                 queue!(writer, SetAttribute(crossterm::style::Attribute::Reset))?;
                 modifier = Modifier::empty();
-                queue!(writer, SetBackgroundColor((*clear_bg).into_crossterm()))?;
-                bg = *clear_bg;
+                fg = Color::Reset;
+                bg = Color::Reset;
                 queue!(writer, Clear(crossterm::terminal::ClearType::UntilNewLine))?;
             }
         }
@@ -911,6 +997,8 @@ mod tests {
 
     #[path = "cursor_tests.rs"]
     mod cursor;
+    #[path = "shading_tests.rs"]
+    mod shading;
 
     struct CaptureBackend {
         output: Vec<u8>,
@@ -957,13 +1045,18 @@ mod tests {
             (crate::pets::ImageProtocol::KittyLocalFile, None),
             (crate::pets::ImageProtocol::Kitty, Some(0x80_0100)),
         ] {
-            let image = std::sync::Arc::new(
-                crate::transcript_image::TranscriptImage::load(&path, /*width*/ 40, protocol)
-                    .unwrap(),
-            );
+            let image = crate::transcript_image::PreparedImage::load_for_cells(
+                &crate::transcript_image::local::ImageFile::at(&path).unwrap(),
+                /*columns*/ 38,
+                protocol,
+                crate::transcript_image::PreviewKind::Inspected,
+                /*cell_size*/ None,
+            )
+            .unwrap()
+            .image;
             let mut terminal =
                 Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
-            terminal.tmux_kitty_image_base = tmux_base;
+            terminal.virtual_image_base = tmux_base;
             let size = terminal.last_known_screen_size;
             terminal.set_viewport_area(Rect::new(
                 /*x*/ 0,
@@ -997,6 +1090,7 @@ mod tests {
                                 ),
                                 first_row: 0,
                                 file: None,
+                                terminal_id: None,
                             });
                     })
                     .unwrap();
@@ -1025,6 +1119,76 @@ mod tests {
             assert_eq!(terminal.backend().output().matches("_Ga=d").count(), 1);
             assert!(retained.is_empty());
         }
+    }
+
+    #[test]
+    fn native_kitty_moves_an_image_without_resending_other_visible_images() {
+        use crate::pets::ImageProtocol;
+        use crate::transcript_image::ImagePlacement;
+        use crate::transcript_image::TranscriptImage;
+        use std::sync::Arc;
+
+        let mut terminal =
+            Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
+        let size = terminal.last_known_screen_size;
+        terminal.set_viewport_area(size.into());
+        let raster = Arc::new(TranscriptImage {
+            protocol: ImageProtocol::Kitty,
+            survives_history_insertion: ImageProtocol::Kitty.survives_history_insertion(),
+            columns: 2,
+            rows: 2,
+            pixels: image::RgbaImage::from_pixel(16, 32, image::Rgba([10, 110, 200, 255])),
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let fixed = ImagePlacement {
+            image: Arc::clone(&raster),
+            area: Rect::new(
+                /*x*/ 2, /*y*/ 2, /*width*/ 2, /*height*/ 2,
+            ),
+            first_row: 0,
+            file: None,
+            terminal_id: None,
+        };
+        let mut moving = fixed.registration();
+        moving.area.x = 16;
+        let mut retained = Vec::new();
+        terminal
+            .draw_with_size(size, &mut retained, |frame| {
+                frame
+                    .image_placements
+                    .extend([fixed.registration(), moving.registration()]);
+            })
+            .unwrap();
+        let original_ids: Vec<_> = retained.iter().map(|image| image.terminal_id).collect();
+        assert_eq!(terminal.backend().output().matches("_Ga=T").count(), 2);
+
+        moving.area.x += 2;
+        terminal
+            .draw_with_size(size, &mut retained, |frame| {
+                frame
+                    .image_placements
+                    .extend([fixed.registration(), moving.registration()]);
+            })
+            .unwrap();
+        let output = terminal.backend().output();
+        assert_eq!(output.matches("_Ga=T").count(), 2);
+        assert_eq!(output.matches("_Ga=p").count(), 1);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|image| image.terminal_id)
+                .collect::<Vec<_>>(),
+            original_ids
+        );
+
+        terminal
+            .draw_with_size(size, &mut retained, |frame| {
+                frame.image_placements.push(moving.registration());
+            })
+            .unwrap();
+        assert_eq!(terminal.backend().output().matches("_Ga=T").count(), 2);
+        assert_eq!(retained[0].terminal_id, original_ids[1]);
     }
 
     impl Backend for CaptureBackend {
@@ -1348,7 +1512,7 @@ mod tests {
             assert!(
                 commands
                     .iter()
-                    .any(|command| matches!(command, DrawCommand::ClearToEnd { x: 2, y: 0, .. })),
+                    .any(|command| matches!(command, DrawCommand::ClearToEnd { x: 2, y: 0 })),
                 "expected clear-to-end after {before:?} became {after:?}; commands: {commands:?}"
             );
         }
@@ -1416,6 +1580,8 @@ mod tests {
                     .any(|command| matches!(command, DrawCommand::Put { x: 1, y: 0, .. })),
                 "expected the always-update cell in {text:?} to be emitted; commands: {commands:?}"
             );
+            next[(1, 0)].set_diff_option(CellDiffOption::Skip);
+            assert!(diff_buffers(&previous, &next).is_empty());
         }
     }
 

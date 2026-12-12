@@ -1,4 +1,5 @@
 //! Builds and sends foreground and speculative remote V2 compaction attempts.
+//! Only known legacy compaction models omit final-answer schemas.
 
 use crate::context::UserGoalUpdate;
 use codex_login::AuthOwner;
@@ -18,7 +19,7 @@ use crate::compact_remote_history::trim_function_call_history_to_fit_context_win
 use crate::context::world_state::WorldState;
 use crate::context_manager::ContextManager;
 use crate::context_manager::rejected_audio;
-use crate::context_manager::replace_unresolvable_image_files;
+use crate::context_manager::replace_unresolvable_media_files;
 use crate::responses_metadata::CompactionTurnMetadata;
 use crate::session::CompactionPrefix;
 use crate::session::session::Session;
@@ -73,6 +74,7 @@ pub(crate) struct BackgroundCompactionInput {
 }
 
 pub(super) async fn run_remote_compact_v2_attempt(
+    request: &mut crate::hook_runtime::sampling::SamplingRequest,
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     compaction_trace: &CompactionTraceContext,
@@ -154,7 +156,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 base_instructions,
                 input,
                 metadata,
-                CompactionRequestTransport::Foreground(client_session),
+                CompactionRequestTransport::Foreground(client_session, compaction_metadata.phase()),
                 None,
             )
         }
@@ -171,13 +173,50 @@ pub(super) async fn run_remote_compact_v2_attempt(
     };
     let mut unavailable =
         rejected_audio::unavailable_file_audio(&input, sess.services.image_store.as_ref()).await;
-    rejected_audio::project_compaction_audio(&mut input, &mut prompt_input_metadata, &unavailable);
+    let durations = if crate::compact_audio::applies(turn_context, &model_info.input_modalities) {
+        Some(crate::session::file_audio::snapshot(sess).await)
+    } else {
+        None
+    };
+    // If the preferred file has expired, older recordings omitted for space
+    // may fit again. Keep the original pairs only for a budgeted file retry.
+    let over_budget = durations
+        .as_deref()
+        .filter(|d| crate::compact_audio::request_exceeds_budget(&input, d));
+    let mut untrimmed = over_budget
+        .filter(|_| {
+            input
+                .iter()
+                .any(|item| item.file_audio_ids().next().is_some())
+        })
+        .map(|_| (input.clone(), prompt_input_metadata.clone()));
+    rejected_audio::project_compaction_audio(
+        &mut input,
+        &mut prompt_input_metadata,
+        &unavailable,
+        over_budget,
+    );
     let tools_in_history = step_context.incremental_tools_feature().is_some()
         && input
             .iter()
             .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
     let tool_router = &step_context.tool_router;
-    let mut prompt = Prompt {
+    // Bedrock uses the same model names with an `openai.` prefix.
+    let compaction_model = model_info
+        .slug
+        .strip_prefix("openai.")
+        .unwrap_or(&model_info.slug);
+    // These legacy families summarize on the final channel; GPT-5.2-Codex does not.
+    // All other models, including future names, are assumed to have a separate summary channel.
+    let uses_legacy_compaction = compaction_model == "gpt-5"
+        || compaction_model.starts_with("gpt-5-")
+        || compaction_model == "gpt-5.1"
+        || compaction_model.starts_with("gpt-5.1-")
+        || ((compaction_model == "gpt-5.2" || compaction_model.starts_with("gpt-5.2-"))
+            && !compaction_model.starts_with("gpt-5.2-codex"))
+        || compaction_model == "gpt-5.4-nano"
+        || compaction_model.starts_with("gpt-5.4-nano-");
+    let mut prompt = Arc::new(Prompt {
         input,
         tools: if tools_in_history {
             tool_router
@@ -191,48 +230,65 @@ pub(super) async fn run_remote_compact_v2_attempt(
         },
         parallel_tool_calls: true,
         base_instructions,
-        output_schema: None,
-        output_schema_strict: true,
+        // Preserve the cached output-format prefix except for known legacy compaction models.
+        output_schema: if uses_legacy_compaction {
+            None
+        } else {
+            turn_context.final_output_json_schema.clone()
+        },
+        output_schema_strict: !crate::guardian::is_basic_session_source(
+            &turn_context.session_source,
+        ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
-    };
+    });
 
     let mut responses_metadata = match captured_window {
         Some(window) => {
-            sess.compaction_responses_metadata_for_window(turn_context, compaction_metadata, window)
+            sess.compaction_responses_metadata_for_window(step_context, compaction_metadata, window)
         }
         None => {
-            sess.compaction_responses_metadata(turn_context, compaction_metadata)
+            sess.compaction_responses_metadata(step_context, compaction_metadata)
                 .await
         }
     };
     responses_metadata.tool_namespaces_info = tool_router.tool_namespaces_info().cloned();
-    // The file may disappear after the availability check, or the store may
-    // defer validation to Responses. Retry only an unambiguously rejected ID.
-    let mut submitted_audio = rejected_audio::SubmittedFileAudio::from_request(
-        &prompt.input,
-        /*accepted*/ None,
-        prompt
-            .input
-            .iter()
-            .zip(&prompt_input_metadata)
-            .filter_map(|(item, metadata)| {
-                rejected_audio::clear_checkpoint(item, metadata.as_ref())
-            }),
-    );
+    let mut audio_retries = 0;
+    let mut retried_file = false;
     let RemoteCompactionV2Output {
         compaction_output,
         response_id,
         token_usage,
     } = loop {
-        prompt.input.push(ResponseItem::CompactionTrigger {});
-        let trace_attempt = compaction_trace.start_attempt(&serde_json::json!({
-            "model": model_info.slug.as_str(),
-            "instructions": prompt.base_instructions.text.as_str(),
-            "input": &prompt.input,
-            "parallel_tool_calls": prompt.parallel_tool_calls,
-        }));
+        // Recompute attribution against each smaller request. A file that
+        // disappears after preflight still gets at most one file retry.
+        let submitted_audio = rejected_audio::SubmittedFileAudio::from_request(
+            &prompt.input,
+            /*accepted*/ None,
+            prompt
+                .input
+                .iter()
+                .zip(&prompt_input_metadata)
+                .filter_map(|(item, metadata)| {
+                    rejected_audio::clear_checkpoint(item, metadata.as_ref())
+                }),
+        );
+        Arc::make_mut(&mut prompt)
+            .input
+            .push(ResponseItem::CompactionTrigger {});
+        // A retry can edit its input while the worker still holds this attempt's snapshot.
+        let trace_prompt = Arc::clone(&prompt);
+        let trace_model = model_info.slug.clone();
+        let trace_attempt = compaction_trace.start_attempt(move || {
+            serde_json::json!({
+                "model": trace_model,
+                "instructions": trace_prompt.base_instructions.text.as_str(),
+                "input": &trace_prompt.input,
+                "parallel_tool_calls": trace_prompt.parallel_tool_calls,
+            })
+        });
         let compaction_output_result = run_remote_compaction_request_v2(
+            request,
             sess,
             step_context,
             &prompt,
@@ -246,30 +302,56 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 .as_ref()
                 .map(|output| std::slice::from_ref(&output.compaction_output)),
         );
-        prompt.input.pop();
-        match compaction_output_result {
+        let error = match compaction_output_result {
             Ok(output) => break output,
-            Err(error) => {
-                let Some(id) = submitted_audio
-                    .take()
-                    .and_then(|audio| audio.rejected_file_id(error.details()))
-                else {
-                    return Err(error);
-                };
-                unavailable.insert(id);
-                rejected_audio::project_compaction_audio(
-                    &mut prompt.input,
-                    &mut prompt_input_metadata,
-                    &unavailable,
-                );
+            Err(error) => error,
+        };
+        let input = &mut Arc::make_mut(&mut prompt).input;
+        input.pop(); // A compaction trigger belongs only to the request.
+        if durations.is_some() && crate::compact_audio::combined_limit(error.details()) {
+            // A later file rejection can free room even when the first
+            // request fit our estimate and only Responses detected overflow.
+            if !retried_file && submitted_audio.is_some() && untrimmed.is_none() {
+                untrimmed = Some((input.clone(), prompt_input_metadata.clone()));
             }
+            if !crate::compact_audio::retry_compaction(
+                error.details(),
+                &mut audio_retries,
+                turn_context.history_sequence_at_start,
+                input,
+                &mut prompt_input_metadata,
+            ) {
+                return Err(error);
+            }
+            if let CompactionRequestTransport::Foreground(client, _) = &mut transport {
+                client.discard_websocket_continuation("audio_retry");
+            }
+            continue;
         }
+        let rejected_id = submitted_audio
+            .filter(|_| !retried_file)
+            .and_then(|audio| audio.rejected_file_id(error.details()))
+            .ok_or(error)?;
+        retried_file = true;
+        unavailable.insert(rejected_id);
+        if let Some((original, metadata)) = untrimmed.take() {
+            *input = original;
+            prompt_input_metadata = metadata;
+        }
+        rejected_audio::project_compaction_audio(
+            input,
+            &mut prompt_input_metadata,
+            &unavailable,
+            durations.as_deref(),
+        );
     };
+    let mut prompt_input = Arc::unwrap_or_clone(prompt).input;
+    prompt_input.pop(); // Exclude the request-only trigger from checkpoint history.
     Ok(RemoteCompactV2Attempt {
         rejected_audio_file_ids: unavailable,
         input_goal_ids,
         trace_input_history,
-        prompt_input: prompt.input,
+        prompt_input,
         prompt_input_metadata,
         compaction_output,
         compaction_response_id: response_id,
@@ -338,7 +420,7 @@ pub(crate) async fn run_background_compaction(
 ) -> CodexResult<BackgroundCompactionCandidate> {
     tokio::select! {
         _ = shutdown_cancellation.cancelled() => return Err(CodexErr::TurnAborted),
-        () = replace_unresolvable_image_files(
+        () = replace_unresolvable_media_files(
             prepared_input.input.iter_mut(),
             sess.services.image_store.as_ref(),
         ) => {},
@@ -350,7 +432,11 @@ pub(crate) async fn run_background_compaction(
         CompactionImplementation::ResponsesCompactionV2,
         phase,
     );
+    let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
+        codex_hooks::SamplingKind::BackgroundCompaction,
+    );
     let attempt = run_remote_compact_v2_attempt(
+        &mut request,
         sess,
         &step_context,
         &CompactionTraceContext::disabled(),

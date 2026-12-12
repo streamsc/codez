@@ -11,6 +11,8 @@ use codex_api::SharedAuthProvider;
 use codex_api::TransportError;
 use codex_features::RuntimeAuthMode;
 use codex_login::AuthManager;
+use codex_login::AuthManagerConfig;
+use codex_login::AuthManagerInitializationError;
 use codex_login::CodexAuth;
 use codex_login::WorkspaceRoutingRequest;
 use codex_login::default_client::ClientRedirectPolicy;
@@ -448,6 +450,16 @@ pub fn create_model_provider(
     create_model_provider_with_runtime(provider_info, auth_manager, /*runtime_auth*/ None)
 }
 
+/// Creates a model provider using the local login settings.
+pub async fn create_model_provider_from_local_config(
+    provider_info: ModelProviderInfo,
+    config: &impl AuthManagerConfig,
+) -> Result<SharedModelProvider, AuthManagerInitializationError> {
+    let credentials =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await?;
+    Ok(create_model_provider(provider_info, Some(credentials)))
+}
+
 pub(crate) fn create_model_provider_with_runtime(
     provider_info: ModelProviderInfo,
     auth_manager: Option<Arc<AuthManager>>,
@@ -493,9 +505,26 @@ impl ConfiguredModelProvider {
         let auth_manager = auth_manager_for_provider(auth_manager, &info);
         let runtime_for_destination = |destination: Option<&str>| {
             runtime_auth.clone().filter(|_| {
-                destination.is_none_or(|url| {
-                    codex_http_client::classify_openai_api_url(url)
-                        != codex_http_client::OpenAiDestination::Other
+                destination.is_none_or(|destination| {
+                    match codex_http_client::classify_openai_api_url(destination) {
+                        codex_http_client::OpenAiDestination::Supported => true,
+                        codex_http_client::OpenAiDestination::Other => false,
+                        codex_http_client::OpenAiDestination::Unsupported => {
+                            // Configured gateways use their own authentication in either runtime
+                            // mode. Other unsupported OpenAI origins still reach URL validation.
+                            !(gateway_auth_manager.as_ref().is_some_and(Result::is_ok)
+                                && codex_http_client::validate_https_endpoint_url(
+                                    destination,
+                                    "model provider destination",
+                                )
+                                .is_ok_and(|url| {
+                                    url.port_or_known_default() == Some(443)
+                                        && url.host_str().is_some_and(|host| {
+                                            host.split('.').all(|label| !label.is_empty())
+                                        })
+                                }))
+                        }
+                    }
                 })
             })
         };
@@ -777,3 +806,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gateway_runtime_tests.rs"]
+mod gateway_runtime_tests;

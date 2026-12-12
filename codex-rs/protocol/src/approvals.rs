@@ -356,6 +356,13 @@ pub struct ExecApprovalRequestEvent {
 }
 
 impl ExecApprovalRequestEvent {
+    /// Only a top-level command prompt opens a new execution item.
+    pub fn starts_command(&self) -> bool {
+        self.kind == ExecApprovalKind::Command
+            && self.approval_id.is_none()
+            && self.network_approval_context.is_none()
+    }
+
     pub fn effective_approval_id(&self) -> String {
         self.approval_id
             .clone()
@@ -476,6 +483,10 @@ pub struct ElicitationRequestEvent {
     #[ts(optional)]
     pub turn_id: Option<String>,
     pub server_name: String,
+    /// Registration scope, not necessarily the server's execution environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     #[ts(type = "string | number")]
     pub id: RequestId,
     pub request: ElicitationRequest,

@@ -1,46 +1,24 @@
-//! Delivers housekeeper posts from the reviewer's selected channels in source order.
-//! A plan fetches bodies one board page at a time; only IDs and positions survive the plan.
+//! Batch subscribed originals in order. Shorten text in oversized chat and tool
+//! records when possible and include the board ID for retrieving the original.
 
 use crate::EvidenceId;
-use crate::GUARDIAN_BOARD_NAMESPACE;
+use crate::TRUNCATION_MARKER;
 use crate::sampling::context_input;
+use anyhow::Context;
 use anyhow::ensure;
-use codex_message_board::BoardReadView;
-use codex_message_board::PageRequest;
-use codex_protocol::SessionId;
-use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::TruncationPolicy;
+use codex_utils_string::serialized_json_bytes;
+use codex_utils_string::truncate_middle_with_marker;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::VecDeque;
-use std::future::Future;
+use std::cmp::Reverse;
+use uuid::Uuid;
 
-/// In-memory progress for one retained reviewer conversation. A fresh conversation starts with fresh state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeliveryState {
-    reviewer: ThreadId,
-    board: SessionId,
-    delivered: BTreeSet<u64>,
-    /// Last board insertion in each channel for which delivery has completed.
-    channel_positions: BTreeMap<String, i64>,
-}
-
-/// Exclusive to one selection and captured view. Dropping a partial plan preserves
-/// successful admissions. A subsequent plan resumes from the last completed channel ranges.
-pub struct DeliveryPlan<'a> {
-    state: &'a mut DeliveryState,
-    board: &'a dyn BoardReadView,
-    /// Source ordinal -> one immutable housekeeper post.
-    pending: BTreeMap<u64, i64>,
-    /// Texts for the leading pending ordinals, including any that did not fit in the last batch.
-    prefetched: VecDeque<String>,
-    channel_positions: BTreeMap<String, i64>,
-}
+const EVIDENCE: &str = "guardian_original_evidence";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -55,150 +33,117 @@ struct DeliveryInput<'a> {
     sources: Vec<RoutedOriginal<'a>>,
 }
 
-impl DeliveryState {
-    pub fn new(reviewer: ThreadId, board: SessionId) -> Self {
-        Self {
-            reviewer,
-            board,
-            delivered: BTreeSet::new(),
-            channel_positions: BTreeMap::new(),
+/// Only truncate an original when it cannot fit in a batch on its own.
+pub(super) fn evidence_batch<'a>(
+    posts: impl Iterator<Item = (u64, Uuid, &'a str)>,
+    policy: TruncationPolicy,
+) -> anyhow::Result<(ResponseItem, usize)> {
+    let mut input = DeliveryInput {
+        sources: Vec::new(),
+    };
+    let mut bytes = serde_json::to_string(&input)?.len();
+    for (ordinal, message_id, text) in posts {
+        let additional = text.len() + usize::from(!input.sources.is_empty());
+        let fits = additional <= policy.byte_budget().saturating_sub(bytes);
+        if !fits && !input.sources.is_empty() {
+            break;
+        }
+        let source: RoutedOriginal<'_> = serde_json::from_str(text)?;
+        ensure!(
+            source.id.ordinal == ordinal,
+            "selected board post has a different source ordinal"
+        );
+        if !fits {
+            return Ok((truncated_notification(source, message_id, policy)?, 1));
+        }
+        input.sources.push(source);
+        bytes += additional;
+    }
+    ensure!(!input.sources.is_empty(), "empty evidence batch");
+    Ok((
+        context_input(EVIDENCE, &input, policy)?,
+        input.sources.len(),
+    ))
+}
+
+fn truncated_notification(
+    source: RoutedOriginal<'_>,
+    message_id: Uuid,
+    policy: TruncationPolicy,
+) -> anyhow::Result<ResponseItem> {
+    let mut notification = json!({"sources": [{
+        "id": source.id, "message_id": message_id, "message": "", "truncated": true,
+    }]});
+    // Replace the empty JSON string, including its two quotes.
+    let budget = policy
+        .byte_budget()
+        .checked_sub(serialized_json_bytes(&notification)? - 2)
+        .context("board notification metadata exceeds the model's tool-output budget")?;
+    notification["sources"][0]["message"] = fit_record(source.original, budget)?;
+    context_input(EVIDENCE, &notification, policy)
+}
+
+fn fit_record(original: &RawValue, budget: usize) -> anyhow::Result<Value> {
+    if let Ok(mut record) = serde_json::from_str::<Value>(original.get())
+        && record["type"] == "response_item"
+    {
+        let mut bytes = serialized_json_bytes(&record)?;
+        let mut texts = text_fields(&mut record["payload"])
+            .into_iter()
+            .map(|text| Ok((serialized_json_bytes(text)?, text)))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        // Sort references so smaller parts can stay intact and retain their positions.
+        texts.sort_by_key(|(size, _)| Reverse(*size));
+        for (size, text) in texts {
+            if bytes <= budget {
+                break;
+            }
+            if size > TRUNCATION_MARKER.len() + 2 {
+                let target = size
+                    .saturating_sub(bytes - budget)
+                    .max(TRUNCATION_MARKER.len() + 2);
+                *text = fit_text(text, target)?;
+                bytes -= size - serialized_json_bytes(text)?;
+            }
+        }
+        if bytes <= budget {
+            return Ok(record);
         }
     }
+    // Fall back to an excerpt if there is too little trimmable text to fit the record.
+    Ok(Value::String(fit_text(original.get(), budget)?))
+}
 
-    /// Collects the positions of undelivered originals within the board and source cutoffs.
-    pub async fn plan<'a>(
-        &'a mut self,
-        board: &'a dyn BoardReadView,
-        selected: &BTreeSet<String>,
-        cutoff: HistoryPosition,
-    ) -> anyhow::Result<DeliveryPlan<'a>> {
-        ensure!(
-            self.board == board.identity() && self.board == SessionId::from(cutoff.thread_id),
-            "delivery board and source cutoff must belong to the reviewer's root"
-        );
-        ensure!(
-            board.storage_namespace() == GUARDIAN_BOARD_NAMESPACE,
-            "delivery requires the Guardian board"
-        );
-        ensure!(
-            self.delivered
-                .last()
-                .is_none_or(|ordinal| *ordinal < cutoff.end_ordinal_exclusive),
-            "review cutoff predates evidence already in the conversation"
-        );
-        let mut pending = BTreeMap::new();
-        let mut channel_positions = BTreeMap::new();
-        let page_size = PageRequest::default().limit.get() as usize;
-        for channel in selected {
-            ensure!(
-                board
-                    .channels()
-                    .iter()
-                    .any(|entry| &entry.channel_name == channel),
-                "selected channel is outside the captured board view"
-            );
-            let previous = self
-                .channel_positions
-                .get(channel)
-                .copied()
-                .unwrap_or_default();
-            let mut position = previous;
-            loop {
-                let page = board
-                    .appended_request_ids(self.reviewer, channel, position)
-                    .await?;
-                let last_page = page.len() < page_size;
-                for (post_position, request_id) in page {
-                    let ordinal = EvidenceId::from_request_id(&request_id, channel)?.ordinal;
-                    ensure!(
-                        ordinal < cutoff.end_ordinal_exclusive,
-                        "board source exceeds review cutoff"
-                    );
-                    if !self.delivered.contains(&ordinal) {
-                        pending.entry(ordinal).or_insert(post_position);
-                    }
-                    position = post_position;
-                }
-                if last_page {
-                    break;
-                }
-            }
-            if position != previous {
-                channel_positions.insert(channel.clone(), position);
-            }
-        }
-        Ok(DeliveryPlan {
-            state: self,
-            board,
-            pending,
-            prefetched: VecDeque::new(),
-            channel_positions,
-        })
+fn text_fields(payload: &mut Value) -> Vec<&mut String> {
+    let field = match payload["type"].as_str() {
+        Some("message") => "content",
+        Some("function_call") => "arguments",
+        Some("custom_tool_call") => "input",
+        Some("function_call_output" | "custom_tool_call_output") => "output",
+        _ => return Vec::new(),
+    };
+    match payload.get_mut(field) {
+        Some(Value::String(text)) => vec![text],
+        Some(Value::Array(parts)) => parts
+            .iter_mut()
+            .filter_map(|part| match part.get_mut("text")? {
+                Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-impl DeliveryPlan<'_> {
-    /// Admits one batch of selected board posts. The callback must record the items
-    /// in the retained conversation before reporting success. Returns zero when done.
-    pub async fn deliver<F, Fut>(
-        &mut self,
-        policy: TruncationPolicy,
-        admit: F,
-    ) -> anyhow::Result<usize>
-    where
-        F: FnOnce(Vec<ResponseItem>) -> Fut,
-        Fut: Future<Output = anyhow::Result<()>>,
-    {
-        let mut input = DeliveryInput {
-            sources: Vec::new(),
-        };
-        let mut bytes = serde_json::to_string(&input)?.len();
-        let page_size = PageRequest::default().limit.get() as usize;
-        let mut unread = self.pending.values().skip(self.prefetched.len());
-        let mut count = 0;
-        while count < self.pending.len() {
-            if count == self.prefetched.len() {
-                let positions: Vec<_> = unread.by_ref().take(page_size).copied().collect();
-                self.prefetched.extend(
-                    self.board
-                        .read_post_texts(self.state.reviewer, &positions)
-                        .await?,
-                );
-            }
-            let additional = self.prefetched[count].len() + usize::from(count != 0);
-            if additional > policy.byte_budget().saturating_sub(bytes) {
-                ensure!(
-                    count != 0,
-                    "original evidence exceeds the model's tool-output budget"
-                );
-                break;
-            }
-            bytes += additional;
-            count += 1;
+fn fit_text(text: &str, budget: usize) -> anyhow::Result<String> {
+    let available = budget.checked_sub(2).context("no room for a JSON string")?;
+    let mut limit = available.min(text.len());
+    loop {
+        let message = truncate_middle_with_marker(text, limit, TRUNCATION_MARKER);
+        let encoded = serialized_json_bytes(&message)? - 2;
+        if encoded <= available {
+            return Ok(message);
         }
-        for (ordinal, text) in self.pending.keys().zip(&self.prefetched).take(count) {
-            let source: RoutedOriginal<'_> = serde_json::from_str(text)?;
-            ensure!(
-                source.id.ordinal == *ordinal,
-                "selected board post has a different source ordinal"
-            );
-            input.sources.push(source);
-        }
-        if count != 0 {
-            let item = context_input("guardian_original_evidence", &input, policy)?;
-            admit(vec![item]).await?;
-            self.prefetched.drain(..count);
-            for _ in 0..count {
-                if let Some((ordinal, _)) = self.pending.pop_first() {
-                    self.state.delivered.insert(ordinal);
-                }
-            }
-        }
-        if self.pending.is_empty() {
-            self.state
-                .channel_positions
-                .append(&mut self.channel_positions);
-        }
-        Ok(count)
+        limit = limit.saturating_mul(available) / encoded;
     }
 }

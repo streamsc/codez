@@ -3,6 +3,7 @@
 use super::*;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
 
 fn file_audio(file_id: &str) -> ContentItem {
@@ -35,7 +36,7 @@ fn message(content: Vec<ContentItem>) -> ResponseItem {
 
 fn audio_error() -> CodexErrorDetails {
     CodexErrorDetails::InvalidAudioInput {
-        per_recording: true,
+        kind: AudioInputErrorKind::Recording,
         message: "invalid recording".to_string(),
     }
 }
@@ -61,7 +62,7 @@ fn previously_accepted_file_only_disambiguates_clip_specific_errors() {
         &codex_history::RetainedContextEvent::AcceptedFileAudio {
             evidence: evidence.into(),
         },
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(
         context
@@ -81,13 +82,30 @@ fn previously_accepted_file_only_disambiguates_clip_specific_errors() {
     assert!(
         !candidate.matches_rejection(&CodexErrorDetails::InvalidAudioInput {
             message: "The combined audio input is too large.".into(),
-            per_recording: false,
+            kind: AudioInputErrorKind::CombinedTooLarge,
         })
     );
     assert_eq!(
         candidate.rejected_file_id(&audio_error()).as_deref(),
         Some("file_b")
     );
+}
+
+#[test]
+fn unscoped_and_combined_limits_never_reject_an_individual_upload() {
+    for kind in [
+        AudioInputErrorKind::CombinedTooLarge,
+        AudioInputErrorKind::UnknownSizeLimit,
+    ] {
+        let error = CodexErrorDetails::InvalidAudioInput {
+            kind,
+            message: "too large".into(),
+        };
+        assert_eq!(
+            rejected_file_audio_id(&error, &[message(vec![file_audio("only")])]),
+            None
+        );
+    }
 }
 
 #[test]
@@ -105,6 +123,38 @@ fn tool_output_audio_makes_an_invalid_audio_error_ambiguous() {
             None,
             "{kind}"
         );
+    }
+}
+
+#[test]
+fn only_file_backed_tool_audio_competes_with_a_user_upload_for_an_unknown_file_error() {
+    use serde_json::json;
+    for kind in ["function_call_output", "custom_tool_call_output"] {
+        for (part, expected) in [
+            (
+                json!({"type":"input_audio","file_id":"expired_tool_clip"}),
+                None,
+            ),
+            (
+                json!({"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}),
+                Some("valid_upload"),
+            ),
+        ] {
+            let output =
+                serde_json::from_value(json!({"type":kind, "call_id":"call", "output":[part]}))
+                    .unwrap();
+            let items = [message(vec![file_audio("valid_upload")]), output];
+            assert_eq!(
+                rejected_file_audio_id(&unknown_file_error(), &items).as_deref(),
+                expected,
+                "{kind}"
+            );
+            assert_eq!(
+                rejected_file_audio_id(&audio_error(), &items),
+                None,
+                "{kind}"
+            );
+        }
     }
 }
 
@@ -145,9 +195,8 @@ fn attributes_audio_error_only_to_one_visible_file_audio() {
     );
 }
 
-#[test]
-fn unknown_file_error_counts_the_submitted_projection_not_raw_history() {
-    let error = CodexErrorDetails::UnexpectedStatus(codex_protocol::error::UnexpectedResponseError {
+fn unknown_file_error() -> CodexErrorDetails {
+    CodexErrorDetails::UnexpectedStatus(codex_protocol::error::UnexpectedResponseError {
         status: http::StatusCode::NOT_FOUND,
         body: serde_json::json!({"error": {"message": "Invalid input: Unknown `file_id` in input content."}}).to_string(),
         url: None,
@@ -156,7 +205,12 @@ fn unknown_file_error_counts_the_submitted_projection_not_raw_history() {
         request_id: None,
         identity_authorization_error: None,
         identity_error_code: None,
-    });
+    })
+}
+
+#[test]
+fn unknown_file_error_counts_the_submitted_projection_not_raw_history() {
+    let error = unknown_file_error();
     let unavailable_image_projection = message(vec![
         ContentItem::InputText {
             text: "[Image unavailable]".to_string(),
@@ -186,6 +240,7 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
             text: "first".to_string(),
         },
         file_audio("file_a"),
+        file_audio("file_b"),
     ]);
     let ResponseItem::Message {
         internal_chat_message_metadata_passthrough,
@@ -198,22 +253,42 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
         content_item_kinds: Some(vec![
             ContentItemKind("user.text".to_string()),
             ContentItemKind("user.audio".to_string()),
+            ContentItemKind("user.audio".to_string()),
         ]),
         ..Default::default()
     });
     let second = message(vec![file_audio("file_b")]);
     let rejected_only = message(vec![file_audio("file_a")]);
     let raw = vec![first, second.clone(), rejected_only];
-    let mut projected = raw
-        .clone()
-        .into_iter()
-        .map(ResponseItemEnvelope::new)
-        .collect();
-    project_file_audio(&mut projected, &BTreeSet::from(["file_a".to_string()]));
-    let projected = projected
-        .into_iter()
-        .map(ResponseItemEnvelope::into_item)
-        .collect::<Vec<_>>();
+    let mut projected = raw.clone();
+    let mut metadata = vec![
+        Some(CodexHarnessMetadata {
+            file_audio_transcripts: [
+                ("file_a".to_string(), "Rejected audio".into()),
+                ("file_b".to_string(), "Retained audio".into()),
+            ]
+            .into(),
+            ..Default::default()
+        }),
+        None,
+        None,
+    ];
+    project_compaction_audio(
+        &mut projected,
+        &mut metadata,
+        &BTreeSet::from(["file_a".to_string()]),
+        /*durations*/ None,
+    );
+    assert_eq!(
+        metadata,
+        vec![
+            Some(CodexHarnessMetadata {
+                file_audio_transcripts: [("file_b".to_string(), "Retained audio".into())].into(),
+                ..Default::default()
+            }),
+            None,
+        ]
+    );
 
     let ResponseItem::Message {
         content,
@@ -225,13 +300,19 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
     };
     assert_eq!(
         content,
-        &[ContentItem::InputText {
-            text: "first".to_string()
-        }]
+        &[
+            ContentItem::InputText {
+                text: "first".to_string()
+            },
+            file_audio("file_b"),
+        ]
     );
     assert_eq!(
         metadata.content_item_kinds,
-        Some(vec![ContentItemKind("user.text".to_string())])
+        Some(vec![
+            ContentItemKind("user.text".to_string()),
+            ContentItemKind("user.audio".to_string()),
+        ])
     );
     assert_eq!(projected[1], second);
     assert_eq!(projected.len(), 2);

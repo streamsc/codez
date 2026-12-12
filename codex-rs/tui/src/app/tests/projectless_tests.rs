@@ -3,8 +3,43 @@
 use super::session_lifecycle_requests::HistoryCapabilities;
 use super::session_lifecycle_requests::start_recording_app_server_with_history;
 use super::*;
+use crate::app::session_lifecycle::FreshSessionStart;
 use codex_context_fragments::side_conversation_boundary;
 use pretty_assertions::assert_eq;
+
+#[tokio::test]
+async fn projectless_new_uses_the_reviewer_for_the_final_permissions() -> Result<()> {
+    let (mut app, _events, _) = make_test_app_with_channels().await;
+    let home = tempfile::tempdir()?;
+    let cwd = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[windows]\nsandbox = 'unelevated'\n",
+    )?;
+    app.config.codex_home = home.path().abs();
+    app.config = app.rebuild_config_for_cwd(cwd.path().to_path_buf()).await?;
+    assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::User);
+    let previous = ThreadId::new();
+    app.configure_test_session_quiet(test_thread_session(previous, cwd.path().to_path_buf()));
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+    app.start_fresh_session(
+        &mut tui,
+        &mut server,
+        FreshSessionStart::PreserveCurrentView(None),
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    assert_ne!(app.chat_widget.thread_id().expect("fresh thread"), previous);
+    assert_eq!(
+        app.chat_widget.config_ref().approvals_reviewer,
+        ApprovalsReviewer::User
+    );
+    server.shutdown().await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn projectless_permissions_survive_session_transitions_without_trust() -> Result<()> {
@@ -41,18 +76,17 @@ sandbox = "unelevated"
     app.config = app
         .rebuild_config_for_cwd(source.path().to_path_buf())
         .await?;
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(
-            ThreadId::new(),
-            source.path().to_path_buf(),
-        ));
+    app.configure_test_session_quiet(test_thread_session(
+        ThreadId::new(),
+        source.path().to_path_buf(),
+    ));
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     app.start_fresh_session(
         &mut tui,
         &mut server,
-        /*session_start_source*/ None,
+        FreshSessionStart::PreserveCurrentView(None),
         /*initial_user_message*/ None,
         /*new_thread_name*/ None,
     )
@@ -163,7 +197,7 @@ sandbox = "unelevated"
     })
     .await??;
     response.single_request();
-    let (next, _) = app.load_new_session_config(&server).await?;
+    let (next, _, _) = app.load_new_session_config(&server).await?;
     assert_eq!(
         next.permissions.permission_profile(),
         &PermissionProfile::workspace_write()
@@ -211,7 +245,7 @@ sandbox = "unelevated"
     std::fs::create_dir(untrusted.path().join(".codex"))?;
     std::fs::write(untrusted.path().join(".codex/config.toml"), "")?;
     crate::config_update::write_trusted_project(server.request_handle(), untrusted.path()).await?;
-    app.new_agents_overview_session(&mut tui, &mut server, Some(untrusted.path().abs()))
+    app.new_agents_overview_session(&mut tui, &mut server, Some(untrusted.path().to_path_buf()))
         .await?;
     server
         .thread_inject_items(
@@ -331,17 +365,24 @@ async fn local_projectless_defaults_respect_trust_scope_and_explicit_settings() 
             LoaderOverrides::without_managed_config_for_tests(),
         )
         .await?;
+        let defaults = crate::config_update::read_effective_config_with_layers(
+            &server.request_handle(),
+            config.cwd.display().to_string(),
+        )
+        .await?;
         let startup = crate::app::startup::prepare_fresh_startup_config(
             &mut config,
             &server,
-            &AppServerTarget::Embedded,
+            &defaults,
             &[],
             &overrides,
             &EnvironmentManager::default_for_tests(),
-        )
-        .await?;
+        );
         if expected_approval.is_some() {
-            assert_eq!(startup.approval_policy, None);
+            assert!(matches!(
+                startup.approval_policy,
+                Some(Approval::Granular(_))
+            ));
         }
         assert_eq!(
             startup.prompt_windows_sandbox,

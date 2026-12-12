@@ -3,12 +3,14 @@
 use codex_app_server_protocol as protocol;
 use codex_cloud_client as cloud;
 use codex_protocol::models::ImageDetail;
+use codex_protocol::models::MessagePhase;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::bail;
 
 pub(super) fn turn(summary: cloud::TurnSummary) -> Result<protocol::Turn> {
     Ok(protocol::Turn {
         id: summary.id,
+        client_turn_id: None,
         root_turn_id: None,
         items: Vec::new(),
         items_view: protocol::TurnItemsView::NotLoaded,
@@ -45,7 +47,15 @@ pub(super) fn transcript(
                 turn: turn(summary)?,
             })
         }
-        cloud::TranscriptUpdate::TurnCompleted(summary) => {
+        cloud::TranscriptUpdate::TurnCompleted(mut summary) => {
+            // Completion is terminal even when this client cannot interpret its status.
+            if matches!(summary.status, cloud::TurnStatus::Unknown(_)) {
+                summary.status = cloud::TurnStatus::Failed;
+                summary.error.get_or_insert_with(|| cloud::TurnFailure {
+                    message: "The cloud returned an unsupported turn status.".into(),
+                    additional_details: None,
+                });
+            }
             Notification::TurnCompleted(protocol::TurnCompletedNotification {
                 thread_id,
                 turn: turn(summary)?,
@@ -136,18 +146,26 @@ pub(super) fn item_summary(item: cloud::ItemSummary) -> Option<protocol::ThreadI
                             }),
                         }
                     }
+                    cloud::UserMessageInput::Mention { name, path } => {
+                        protocol::UserInput::Mention { name, path }
+                    }
                 })
                 .collect(),
         },
         cloud::ItemSummary::AgentMessage {
             id,
             text,
+            phase,
             questions,
         } => protocol::ThreadItemPayload::AgentMessage {
             moderation: None,
             id,
             text,
-            phase: None,
+            phase: phase.map(|phase| match phase {
+                cloud::AgentMessagePhase::Commentary => MessagePhase::Commentary,
+                cloud::AgentMessagePhase::FinalAnswer => MessagePhase::FinalAnswer,
+                cloud::AgentMessagePhase::PartialAnswer => MessagePhase::PartialAnswer,
+            }),
             memory_citation: None,
             delivery: None,
             questions: questions.map(|questions| {

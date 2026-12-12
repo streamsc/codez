@@ -261,6 +261,15 @@ impl ChatWidget {
             || self.realtime_conversation.recover_late_transcripts
     }
 
+    pub(crate) fn has_realtime_handoff(&self) -> bool {
+        let voice = &self.realtime_conversation;
+        self.may_receive_realtime_transcripts()
+            || !voice.accepted_transcripts.is_empty()
+            || !voice.pending_speech.is_empty()
+            || voice.interleaved_transcript.is_some()
+            || !voice.transcript.is_empty()
+    }
+
     pub(crate) fn toggle_realtime_conversation(&mut self) {
         if self.realtime_conversation.phase == RealtimeConversationPhase::Stopping {
             self.realtime_conversation.startup_retry = StartupRetry::Used;
@@ -377,7 +386,10 @@ impl ChatWidget {
         // Stopping may prevent final transcript events from arriving.
         self.finish_realtime_partial_transcripts();
 
-        if let Some(handle) = self.realtime_conversation.handle.take() {
+        if self.realtime_conversation.startup_abort.is_some() {
+            // Core has no attachment to stop until the provider answer is accepted.
+            self.reset_realtime_conversation();
+        } else if let Some(handle) = self.realtime_conversation.handle.take() {
             handle.close();
             self.realtime_conversation.phase = RealtimeConversationPhase::Stopping;
             self.refresh_terminal_title();
@@ -424,7 +436,6 @@ impl ChatWidget {
                 return;
             }
         };
-        self.realtime_conversation.startup_abort = None;
         if self.realtime_conversation.microphone_muted
             && let Err(error) = offer.handle.set_microphone_muted(/*muted*/ true)
         {
@@ -449,6 +460,7 @@ impl ChatWidget {
             .schedule_frame_in(MICROPHONE_METER_INTERVAL);
         if !self.submit_op(AppCommand::RealtimeConversationStart {
             thread_id,
+            attempt_id,
             offer_sdp: offer.offer_sdp.into(),
         }) {
             self.record_realtime_failure(RealtimeFailureCause::LocalRequest);
@@ -456,10 +468,24 @@ impl ChatWidget {
         }
     }
 
-    pub(super) fn on_realtime_conversation_sdp(&mut self, answer_sdp: String) {
-        if self.realtime_conversation.phase != RealtimeConversationPhase::Starting {
-            return;
-        }
+    pub(crate) fn is_starting_realtime_attempt(
+        &self,
+        thread_id: ThreadId,
+        attempt_id: u64,
+    ) -> bool {
+        self.realtime_conversation.thread_id == Some(thread_id)
+            && self.realtime_conversation.attempt_id == attempt_id
+            && self.realtime_conversation.phase == RealtimeConversationPhase::Starting
+    }
+
+    pub(crate) fn begin_call_negotiation(&mut self) -> futures::future::AbortRegistration {
+        let (abort, registration) = AbortHandle::new_pair();
+        self.realtime_conversation.startup_abort = Some(abort);
+        registration
+    }
+
+    pub(crate) fn accept_realtime_call(&mut self, answer: crate::app_command::RealtimeSdp) {
+        self.realtime_conversation.startup_abort = None;
         let Some(handle) = self.realtime_conversation.handle.clone() else {
             return;
         };
@@ -469,7 +495,7 @@ impl ChatWidget {
         let attempt_id = self.realtime_conversation.attempt_id;
         let app_event_tx = self.app_event_tx.clone();
         std::thread::spawn(move || {
-            let result = handle.apply_answer_sdp(answer_sdp);
+            let result = handle.apply_answer_sdp(answer.into());
             app_event_tx.send(AppEvent::RealtimeWebrtcConnected {
                 thread_id,
                 attempt_id,
@@ -1866,7 +1892,8 @@ impl ChatWidget {
         }
         // The helper may already have exited while app-server still owns the
         // voice session. An acknowledged backend start still needs a stop RPC.
-        let backend_thread_id = if self.realtime_conversation.handle.is_some()
+        let backend_thread_id = if (self.realtime_conversation.handle.is_some()
+            && self.realtime_conversation.startup_abort.is_none())
             || self.realtime_conversation.backend_started
         {
             self.realtime_conversation.thread_id

@@ -25,6 +25,8 @@ use serde::de::SeqAccess;
 use serde::de::Visitor;
 use std::collections::BTreeMap;
 use std::fmt;
+use unicode_general_category::GeneralCategory;
+use unicode_general_category::get_general_category;
 
 /// Highest function key supported by portable TUI keymap configuration.
 pub const MAX_FUNCTION_KEY: u8 = 24;
@@ -43,6 +45,14 @@ const MAX_KEY_CHORD_STROKES: usize = 2;
 pub struct KeybindingSpec(#[schemars(with = "String")] pub String);
 
 impl KeybindingSpec {
+    /// Whether a character can be written literally in a keybinding stroke.
+    pub fn is_literal_character(ch: char) -> bool {
+        !ch.is_control()
+            && !ch.is_whitespace()
+            && ch != '-'
+            && get_general_category(ch) != GeneralCategory::Format
+    }
+
     /// Returns the canonical key-spec string (for example `ctrl-x ctrl-s`).
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -137,6 +147,8 @@ pub struct TuiGlobalKeymap {
     pub leader: Option<KeybindingsSpec>,
     /// Change where a new conversation runs.
     pub change_host: Option<KeybindingsSpec>,
+    /// Choose a saved environment for a new Cloud conversation.
+    pub choose_cloud_environment: Option<KeybindingsSpec>,
     /// Focus the main conversation composer.
     pub focus_main_composer: Option<KeybindingsSpec>,
     /// Focus the side conversation, or hide it when already focused.
@@ -205,6 +217,10 @@ pub struct TuiGlobalKeymap {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TuiChatKeymap {
+    /// Scroll the fullscreen chat up by one row.
+    pub scroll_up: Option<KeybindingsSpec>,
+    /// Scroll the fullscreen chat down by one row.
+    pub scroll_down: Option<KeybindingsSpec>,
     /// Open saved prompts and slash commands.
     pub open_presets: Option<KeybindingsSpec>,
     /// Start or stop a voice conversation.
@@ -243,6 +259,10 @@ pub struct TuiComposerKeymap {
     pub history_search_previous: Option<KeybindingsSpec>,
     /// Move to the next match in reverse history search.
     pub history_search_next: Option<KeybindingsSpec>,
+    /// Undo the last edit to the composer draft.
+    pub undo: Option<KeybindingsSpec>,
+    /// Redo an undone composer edit.
+    pub redo: Option<KeybindingsSpec>,
 }
 
 /// Editor context keybindings for text editing inside text areas.
@@ -351,6 +371,12 @@ pub struct TuiVimNormalKeymap {
     pub change_to_line_end: Option<KeybindingsSpec>,
     /// Yank the entire line (`Y`).
     pub yank_line: Option<KeybindingsSpec>,
+    /// Delete the character before the cursor (`X`).
+    pub delete_char_backward: Option<KeybindingsSpec>,
+    /// Change the current line and enter insert mode (`S`).
+    pub substitute_line: Option<KeybindingsSpec>,
+    /// Paste before cursor or above the current line (`P`).
+    pub paste_before: Option<KeybindingsSpec>,
     /// Paste after cursor (`p`).
     pub paste_after: Option<KeybindingsSpec>,
     /// Begin delete operator; next key selects motion (`d`).
@@ -482,6 +508,8 @@ pub struct TuiPagerKeymap {
     pub close_transcript: Option<KeybindingsSpec>,
     /// Find text in a transcript pager.
     pub find: Option<KeybindingsSpec>,
+    /// Mark Markdown structure under the caret in transcript selection mode.
+    pub mark_markdown: Option<KeybindingsSpec>,
 }
 
 /// List selection context keybindings for popup-style selectable lists.
@@ -514,6 +542,10 @@ pub struct TuiListKeymap {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TuiAgentsKeymap {
+    /// Select the first task in the next group.
+    pub next_group: Option<KeybindingsSpec>,
+    /// Select the first task in the previous group.
+    pub previous_group: Option<KeybindingsSpec>,
     /// Open the session resume picker.
     pub resume: Option<KeybindingsSpec>,
     /// Search the available agent tasks.
@@ -572,7 +604,7 @@ pub struct TuiApprovalKeymap {
 /// input handlers. Runtime consumers should resolve it into
 /// `RuntimeKeymap` first so precedence, empty-list unbinding, and duplicate-key
 /// validation are applied consistently.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TuiKeymap {
     #[serde(default)]
@@ -599,6 +631,27 @@ pub struct TuiKeymap {
     pub agents: TuiAgentsKeymap,
     #[serde(default)]
     pub approval: TuiApprovalKeymap,
+}
+
+impl Clone for TuiKeymap {
+    // Keep the field-by-field clone out of line so callers share one copy of the code.
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            global: self.global.clone(),
+            chat: self.chat.clone(),
+            composer: self.composer.clone(),
+            editor: self.editor.clone(),
+            vim_normal: self.vim_normal.clone(),
+            vim_operator: self.vim_operator.clone(),
+            vim_search: self.vim_search.clone(),
+            vim_text_object: self.vim_text_object.clone(),
+            pager: self.pager.clone(),
+            list: self.list.clone(),
+            agents: self.agents.clone(),
+            approval: self.approval.clone(),
+        }
+    }
 }
 
 /// Normalize one user-entered key spec into canonical storage format.
@@ -744,11 +797,11 @@ fn normalize_key_name(key: &str, original: &str) -> Result<String, String> {
         other => other,
     };
 
-    if alias.len() == 1 {
-        let ch = alias.chars().next().unwrap_or_default();
-        if ch.is_ascii() && !ch.is_ascii_control() && ch != '-' {
-            return Ok(alias.to_string());
-        }
+    if alias
+        .parse()
+        .is_ok_and(KeybindingSpec::is_literal_character)
+    {
+        return Ok(alias.to_string());
     }
 
     if matches!(
@@ -791,6 +844,26 @@ See the Codex keymap documentation for supported actions and examples."
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn formatting_characters_cannot_replace_list_shortcuts() {
+        for ch in ['\u{200b}', '\u{202e}', '\u{2066}', '\u{feff}', '\u{e0001}'] {
+            for binding in [ch.to_string(), format!("ctrl-{ch}"), format!("ctrl-x {ch}")] {
+                let config = format!("[list]\nmove_down = '{binding}'");
+                let error = toml::from_str::<TuiKeymap>(&config)
+                    .expect_err("formatting characters must not replace navigable shortcuts");
+                assert!(error.to_string().contains("unknown key"));
+            }
+        }
+        for binding in ["с", "ctrl-с", "界", "shift-Ф", "ctrl-x é", "alt-y"] {
+            let config = format!("[list]\nmove_down = '{binding}'");
+            let parsed = toml::from_str::<TuiKeymap>(&config).expect("visible shortcut");
+            assert_eq!(
+                parsed.list.move_down,
+                Some(KeybindingsSpec::One(KeybindingSpec(binding.to_owned())))
+            );
+        }
+    }
 
     #[test]
     fn action_under_global_context_is_accepted() {

@@ -53,13 +53,13 @@ use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::ConfigBuilder;
@@ -118,6 +118,7 @@ async fn list_threads(mcp: &mut TestAppServer) -> Result<ThreadListResponse> {
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -1328,6 +1329,7 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: unfinished_turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -1469,15 +1471,8 @@ async fn thread_fork_can_exclude_turns_and_skip_restored_token_usage() -> Result
     assert_eq!(thread.preview, "Saved user message");
     assert!(thread.turns.is_empty());
 
-    let note = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("thread/tokenUsage/updated"),
-    )
-    .await;
-    assert!(
-        note.is_err(),
-        "excludeTurns=true should not replay token usage"
-    );
+    mcp.assert_no_notification("thread/tokenUsage/updated", DEFAULT_READ_TIMEOUT)
+        .await?;
 
     Ok(())
 }
@@ -1608,6 +1603,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: Some(10),
@@ -1617,6 +1613,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -1785,14 +1782,8 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
             },
         })
         .await?;
-    assert!(
-        timeout(
-            std::time::Duration::from_millis(250),
-            mcp.read_stream_until_notification_message("thread/closed"),
-        )
-        .await
-        .is_err()
-    );
+    mcp.assert_no_notification("thread/closed", std::time::Duration::from_millis(250))
+        .await?;
     Ok(())
 }
 
@@ -1934,7 +1925,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     let codex_home = TempDir::new()?;
     let config = MockResponsesConfig::new(&server.uri());
     let (config, expected_marker_role, thread_source) = match multi_agent_version {
-        MultiAgentVersion::V2 => (
+        MultiAgentVersion::V2 | MultiAgentVersion::V3 => (
             config.enable_feature(Feature::MultiAgentV2),
             "developer",
             Some(ThreadSource::Subagent),
@@ -1991,6 +1982,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: Some("causal-root".to_string()),
             trace_id: None,
             started_at: Some(10),
@@ -2079,7 +2071,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         [
             RolloutLine { item: RolloutItem::SessionMeta(_), .. },
             RolloutLine {
-                item: RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_)),
+                item: RolloutItem::EventMsg { event: EventMsg::ThreadSettingsApplied(_), .. },
                 ..
             },
             RolloutLine {
@@ -2087,7 +2079,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 ..
             },
             RolloutLine {
-                item: RolloutItem::EventMsg(EventMsg::TurnAborted(aborted)),
+                item: RolloutItem::EventMsg { event: EventMsg::TurnAborted(aborted), .. },
                 ..
             },
         ] if matches!(
@@ -2108,6 +2100,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -2165,7 +2158,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         })
     }));
 
-    let ThreadTurnsListResponse { data: turns, .. } = mcp
+    let TurnsPage { data: turns, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
@@ -2220,7 +2213,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     assert_eq!(search.data.len(), 1);
     assert_eq!(search.data[0].item_id, "before-fork");
     assert!(search.next_cursor.is_none());
-    let searched_turns: ThreadTurnsListResponse = mcp
+    let searched_turns: TurnsPage = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
@@ -2247,7 +2240,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
             },
         })
         .await?;
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         data: nested_turns, ..
     } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
@@ -2448,6 +2441,8 @@ async fn thread_fork_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
     let refresh_token_url = format!("{}/oauth/token", server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Startup falls back to defaults after the 401 and ignores config.toml.
+        .with_args(&["-c", &format!("chatgpt_base_url={chatgpt_base_url:?}")])
         .without_auto_env()
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
@@ -2900,6 +2895,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
                 name: "parent_tool".into(),
                 description: "The parent's client-provided tool description.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()
@@ -3095,10 +3091,7 @@ async fn fork_option_disables_mcp_servers(
     )?;
     MockResponsesConfig::new(&server.uri())
         .with_model("gpt-5.4")
-        .with_root_config(&format!(
-            "model_catalog_json = {}\nfeatures.incremental_tools = {incremental_tools}",
-            serde_json::to_string(&catalog)?
-        ))
+        .with_root_config(&format!("features.incremental_tools = {incremental_tools}"))
         .with_extra_config(&format!(
             "[mcp_servers.fixture]\nurl = \"{}/mcp\"\nrequired = true\n",
             mcp_server.uri()
@@ -3111,6 +3104,8 @@ async fn fork_option_disables_mcp_servers(
     let parent = app
         .start_thread(ThreadStartParams {
             history_mode: Some(history_mode),
+            // Only the parent catalog advertises the capability used by the prediction fork.
+            config: Some([("model_catalog_json".into(), json!(catalog))].into()),
             ..Default::default()
         })
         .await?;

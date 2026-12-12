@@ -63,6 +63,7 @@ pub use auth::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
 pub use auth::RefreshTokenError;
 pub use auth::RequestAuthChange;
 pub use auth::UnauthorizedRecovery;
+pub use auth::WorkloadIdentityAccount;
 pub use auth::default_client;
 pub use auth::enforce_login_restrictions;
 pub use auth::is_workload_identity_selected;
@@ -91,6 +92,7 @@ pub use oauth_session::OAuthSessionStatus as GatewayAuthStatus;
 pub use oauth_session::OAuthSessionStatusChange as GatewayAuthStatusChange;
 pub use oauth_session::subscribe_oauth_session_status as subscribe_gateway_auth_status;
 
+pub use oauth_session::OAuthLoginAttempt;
 pub use oauth_session::OAuthLoginControl;
 pub use oauth_session::OAuthRequestCredentials;
 pub use oauth_session::OAuthSessionConfig;

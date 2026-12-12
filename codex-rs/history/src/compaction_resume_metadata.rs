@@ -18,12 +18,21 @@ use std::sync::Arc;
 /// compactions that did not.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CompactionResumeMetadata {
+    /// Next ordinal in the producing thread's seeded item ID sequence at this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_item_ordinal: Option<u64>,
     /// Immutable file references rejected before this checkpoint.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub rejected_audio_file_ids: Arc<BTreeSet<String>>,
+    /// Environment limit for the producing thread if the companion settings record is lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_environment_grant: Option<SpawnEnvironmentGrant>,
     /// Catalog owned by the producing thread; absent in older checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_tools: Option<Box<DynamicToolsSnapshot>>,
+    /// Thread clock floor retained when older history is omitted from resume context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_clock_floor_ms: Option<i64>,
     /// Selected runtime, including when the companion turn context is absent.
     pub multi_agent_version: Option<MultiAgentVersion>,
     /// Turn identity used to admit continuations after cold resume.
@@ -32,6 +41,13 @@ pub struct CompactionResumeMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_attribution: Option<TurnAttribution>,
     pub previous_turn_settings: Option<PreviousTurnSettings>,
+}
+
+/// A fork can contain checkpoints belonging to another thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnEnvironmentGrant {
+    pub thread_id: ThreadId,
+    pub environment_ids: Vec<String>,
 }
 
 /// A thread's dynamic-tool catalog, including an empty catalog after a clear.
@@ -70,6 +86,6 @@ pub fn resume_multi_agent_version(item: &RolloutItem) -> Option<MultiAgentVersio
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_)
         | RolloutItem::RealtimeItem(_)
-        | RolloutItem::EventMsg(_) => None,
+        | RolloutItem::EventMsg { .. } => None,
     }
 }

@@ -10,7 +10,7 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
-fn submission(message_id: &str) -> protocol::TurnStartParams {
+pub(super) fn submission(message_id: &str) -> protocol::TurnStartParams {
     protocol::TurnStartParams {
         thread_id: "t".into(),
         client_user_message_id: Some(message_id.into()),
@@ -55,6 +55,9 @@ async fn native_submission_uses_one_admission_and_keeps_preflight_guards() -> Re
     let (reply_sender, stream) = futures::channel::mpsc::unbounded();
     let mut replies = Replies {
         active: Some(Attachment {
+            turn: None,
+            settings_changed_at: None,
+            identified: Vec::new(),
             thread_id: "t".into(),
             stream: stream.boxed(),
         }),
@@ -62,7 +65,7 @@ async fn native_submission_uses_one_admission_and_keeps_preflight_guards() -> Re
     };
     let worker = tokio::spawn(async move {
         let mut requests = crate::cloud_backend::requests::Requests {
-            client: native,
+            client: std::sync::Arc::new(native),
             account,
             loaded: None,
             warned_partial_history: None,
@@ -186,8 +189,8 @@ async fn native_submission_uses_one_admission_and_keeps_preflight_guards() -> Re
             params: submission("closed"),
         })
         .await?
-        .expect_err("ordinary turn/start keeps its existing disconnected error");
-    assert_eq!(ordinary.code, -32000);
+        .expect_err("a disconnected turn/start must fail before dispatch");
+    assert_eq!(ordinary.code, -32602);
 
     client.shutdown().await?;
     worker.await?;

@@ -492,7 +492,6 @@ extract_bundle() {
   case "$bundle" in
     *.tar.gz|*.tgz)
       [ -f "$bundle" ] || fail "Bundle archive does not exist: $bundle"
-      tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/codez-offline.XXXXXX")"
       archive_listing="$(tar -tzf "$bundle")" || fail "Cannot read bundle archive: $bundle"
       printf '%s\n' "$archive_listing" | awk '
         /^\// || /(^|\/)\.\.($|\/)/ {bad=1}
@@ -690,6 +689,7 @@ BIN_PATH="$BIN_DIR/codez"
 
 detect_target
 os="$(printf '%s' "$system" | tr '[:upper:]' '[:lower:]')"
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/codez-offline.XXXXXX")"
 extract_bundle "$bundle_path"
 mkdir -p "$INSTALL_ROOT" "$RELEASES_DIR" "$BIN_DIR"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then

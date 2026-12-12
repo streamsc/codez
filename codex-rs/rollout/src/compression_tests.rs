@@ -27,8 +27,8 @@ use crate::RolloutItem;
 use crate::RolloutLine;
 use crate::RolloutRecorder;
 use crate::RolloutRecorderParams;
+use crate::RolloutSnippetMatcher;
 use crate::append_rollout_item_to_path;
-use crate::first_rollout_content_match_snippet;
 use crate::read_session_meta_line;
 use crate::search_rollout_matches;
 
@@ -96,12 +96,12 @@ async fn full_history_load_preserves_records_and_errors_across_representations()
 }
 
 #[tokio::test]
-async fn read_session_meta_line_stops_before_invalid_utf8_tail() -> anyhow::Result<()> {
+async fn metadata_and_preview_reads_stop_before_invalid_utf8_tail() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(16);
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
-    write_rollout(&rollout_path, thread_id, "ignored tail")?;
+    write_rollout(&rollout_path, thread_id, "first message")?;
     let mut contents = fs::read(&rollout_path)?;
     contents.resize(contents.len() + 64 * 1024, 0xff);
     fs::write(&rollout_path, contents)?;
@@ -109,16 +109,22 @@ async fn read_session_meta_line_stops_before_invalid_utf8_tail() -> anyhow::Resu
     let session_meta = read_session_meta_line(&rollout_path).await?;
 
     assert_eq!(session_meta.meta.id, thread_id);
+    let summary = crate::list::read_thread_item_from_rollout(rollout_path).await;
+    assert_eq!(
+        summary.and_then(|item| item.first_user_message),
+        Some("first message".to_string())
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn read_session_meta_line_stops_before_invalid_utf8_compressed_tail() -> anyhow::Result<()> {
+async fn metadata_and_preview_reads_stop_before_invalid_utf8_compressed_tail() -> anyhow::Result<()>
+{
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(17);
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
-    write_rollout(&rollout_path, thread_id, "ignored compressed tail")?;
+    write_rollout(&rollout_path, thread_id, "first message")?;
     let mut contents = fs::read(&rollout_path)?;
     contents.resize(contents.len() + 64 * 1024, 0xff);
     fs::write(&rollout_path, contents)?;
@@ -129,6 +135,11 @@ async fn read_session_meta_line_stops_before_invalid_utf8_compressed_tail() -> a
     assert_eq!(session_meta.meta.id, thread_id);
     assert!(!rollout_path.exists());
     assert!(compressed_rollout_path(&rollout_path).exists());
+    let summary = crate::list::read_thread_item_from_rollout(rollout_path).await;
+    assert_eq!(
+        summary.and_then(|item| item.first_user_message),
+        Some("first message".to_string())
+    );
     Ok(())
 }
 
@@ -302,10 +313,7 @@ async fn search_rollout_matches_uses_logical_path_for_compressed_rollout() -> an
     )
     .await?;
 
-    assert_eq!(
-        matches.get(rollout_path.as_path()),
-        Some(&Some("targeted search term".to_string()))
-    );
+    assert_eq!(matches, std::collections::HashSet::from([rollout_path]));
     Ok(())
 }
 
@@ -344,7 +352,7 @@ async fn compressed_search_preserves_first_visible_snippet_and_no_match() -> any
             ("absent", None),
         ] {
             assert_eq!(
-                first_rollout_content_match_snippet(&path, query).await?,
+                RolloutSnippetMatcher::new(query).first_match(&path).await?,
                 expected.map(str::to_string),
                 "compressed={compressed}, query={query}"
             );
@@ -365,11 +373,14 @@ async fn compressed_search_only_reports_stream_errors_before_a_match() -> anyhow
     fs::write(&path, contents)?;
     compress_now(&path)?;
     assert_eq!(
-        first_rollout_content_match_snippet(&path, "needle").await?,
+        RolloutSnippetMatcher::new("needle")
+            .first_match(&path)
+            .await?,
         Some("needle before unreadable tail".to_owned())
     );
     assert_eq!(
-        first_rollout_content_match_snippet(&path, "absent")
+        RolloutSnippetMatcher::new("absent")
+            .first_match(&path)
             .await
             .unwrap_err()
             .kind(),
@@ -439,6 +450,12 @@ async fn worker_compresses_old_active_and_archived_rollouts() -> anyhow::Result<
     let fresh_id = ThreadId::from_string(&fresh_uuid.to_string())?;
     let fresh_path = rollout_path(home.path(), "2025-01-05T12-00-00", fresh_uuid);
     write_rollout(&fresh_path, fresh_id, "fresh active")?;
+    // Reading this recently modified file would advance its old access time on relatime mounts.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&fresh_path)?
+        .set_times(FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH))?;
+    let fresh_accessed = fs::metadata(&fresh_path)?.accessed()?;
 
     let stale_temp = active_path.with_file_name("rollout-stale.jsonl.zst.tmp");
     fs::write(&stale_temp, "stale temp")?;
@@ -466,6 +483,7 @@ async fn worker_compresses_old_active_and_archived_rollouts() -> anyhow::Result<
     assert!(compressed_rollout_path(&archived_path).exists());
     assert!(fresh_path.exists());
     assert!(!compressed_rollout_path(&fresh_path).exists());
+    assert_eq!(fs::metadata(&fresh_path)?.accessed()?, fresh_accessed);
     assert!(!stale_temp.exists());
     assert!(fresh_temp.exists());
     let materialized_path = home.path().join("materialized.jsonl");
@@ -557,6 +575,7 @@ async fn worker_skips_unreadable_metadata_without_blocking_other_compression() -
 
     let unreadable_path = rollout_path(home.path(), "2025-01-03T12-00-01", Uuid::from_u128(21));
     fs::write(unreadable_path.as_path(), "{not json}\n")?;
+    set_old_mtime(&unreadable_path)?;
 
     worker::run(home.path().to_path_buf(), Startup).await?;
 
@@ -1013,40 +1032,84 @@ async fn worker_skips_existing_compressed_archived_rollouts() -> anyhow::Result<
 #[tokio::test]
 async fn worker_skips_when_fresh_run_marker_exists() -> anyhow::Result<()> {
     let home = TempDir::new()?;
+    worker::run(home.path().to_path_buf(), Startup).await?;
+
     let uuid = Uuid::from_u128(11);
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = archived_rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
     write_rollout(&rollout_path, thread_id, "throttled worker")?;
     set_old_mtime(&rollout_path)?;
-    let marker_dir = home.path().join(".tmp");
-    fs::create_dir_all(marker_dir.as_path())?;
-    fs::write(marker_dir.join("rollout-compression.lock"), "recent run")?;
 
-    worker::run(home.path().to_path_buf(), Startup).await?;
-
+    let marker = home.path().join(".tmp/rollout-compression.lock");
+    let cutoff = SystemTime::now() - Duration::from_secs(6 * 60 * 60);
+    let margin = Duration::from_secs(60);
+    let set_marker_time = |time| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)?
+            .set_modified(time)
+    };
+    set_marker_time(cutoff + margin)?;
+    worker::run(home.path().to_path_buf(), RolloutCompressionTrigger::Rpc).await?;
     assert!(rollout_path.exists());
     assert!(!compressed_rollout_path(&rollout_path).exists());
+
+    set_marker_time(cutoff - margin)?;
+    let pending = marker.with_extension("pending");
+    fs::write(&pending, "interrupted marker write")?;
+    worker::run(home.path().to_path_buf(), Startup).await?;
+    assert!(compressed_rollout_path(&rollout_path).exists());
+    assert!(fs::metadata(marker)?.modified()? > cutoff);
+    assert!(!pending.exists());
     Ok(())
 }
 
-#[test]
-fn run_marker_is_removed_unless_persisted() -> anyhow::Result<()> {
+#[tokio::test]
+async fn worker_interrupted_before_completion_allows_immediate_retry() -> anyhow::Result<()> {
     let home = TempDir::new()?;
-    let marker_path = home.path().join(".tmp").join("rollout-compression.lock");
+    let uuid = Uuid::from_u128(11);
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
+    write_rollout(&path, thread_id, "interrupted worker")?;
+    set_old_mtime(&path)?;
+    let marker = home.path().join(".tmp/rollout-compression.lock");
 
-    {
-        let marker = worker::CompressionRunMarker::try_claim(home.path())?;
-        assert!(marker.is_some());
-    }
-    assert!(!marker_path.exists());
-
-    let marker = worker::CompressionRunMarker::try_claim(home.path())?;
-    let Some(marker) = marker else {
-        panic!("expected run marker claim");
+    // Pause publication so a real blocking job owns a temporary file when we cancel the pass.
+    let publication = crate::WriterLockCoordinator::new(home.path())
+        .try_acquire_for_publication(thread_id)?
+        .expect("hold publication until the worker is cancelled");
+    let pass = tokio::spawn(worker::run(home.path().to_path_buf(), Startup));
+    let partial = 'wait: loop {
+        assert!(
+            !pass.is_finished(),
+            "worker exited before creating its temporary file"
+        );
+        let mut files = tokio::fs::read_dir(path.parent().unwrap()).await?;
+        while let Some(file) = files.next_entry().await? {
+            if file.path().extension().is_some_and(|ext| ext == "tmp") {
+                break 'wait file.path();
+            }
+        }
     };
-    marker.persist();
-    assert!(marker_path.exists());
-    assert!(worker::CompressionRunMarker::try_claim(home.path())?.is_none());
+    assert!(!marker.exists());
+    pass.abort();
+    assert!(pass.await.unwrap_err().is_cancelled());
+    assert!(crate::try_acquire_rollout_maintenance_lock(home.path())?.is_none());
+
+    drop(publication);
+    while crate::try_acquire_rollout_maintenance_lock(home.path())?.is_none() {
+        tokio::task::yield_now().await;
+    }
+    assert!(compressed_rollout_path(&path).exists());
+
+    // Recreate the partial output that a process exit would have left behind.
+    fs::write(&partial, "interrupted output")?;
+    let legacy = path.with_file_name("rollout-compress-abc123.tmp");
+    fs::write(&legacy, "possibly still in use")?;
+    worker::run(home.path().to_path_buf(), RolloutCompressionTrigger::Rpc).await?;
+    assert!(marker.exists());
+    assert!(!partial.exists());
+    assert!(legacy.exists());
     Ok(())
 }
 

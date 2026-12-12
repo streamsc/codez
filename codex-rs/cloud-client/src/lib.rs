@@ -1,4 +1,4 @@
-//! Native gRPC client for the Codex cloud ThreadService, using shared HTTP transport policy.
+//! Native client for Codex Cloud threads, using shared transport policy for gRPC and voice signaling.
 //!
 //! Credentials and account selection belong to the caller. Requests are never retried:
 //! a timeout or disconnect can leave Resume admitted. Attach delivers live events only;
@@ -7,11 +7,13 @@
 mod activation;
 mod activation_wire;
 mod discovery;
+mod environments;
 mod history;
 mod history_wire;
 mod item_wire;
 mod items;
 mod prewarm;
+mod realtime;
 mod transcript;
 mod transcript_wire;
 mod turns;
@@ -41,6 +43,7 @@ pub use discovery::ThreadReadState;
 pub use discovery::ThreadSortDirection;
 pub use discovery::ThreadSortKey;
 pub use discovery::ThreadUnreadPosition;
+pub use environments::SavedEnvironment;
 pub use history::HistoryAccess;
 pub use history::HistoryItem;
 pub use history::HistoryOrder;
@@ -49,6 +52,7 @@ pub use history::HistoryQuery;
 pub use history::HistoryTurn;
 pub use history::ListItemsRequest;
 pub use history::ListTurnsRequest;
+pub use items::AgentMessagePhase;
 pub use items::AgentQuestion;
 pub use items::CommandAction;
 pub use items::CommandExecutionSource;
@@ -56,8 +60,11 @@ pub use items::CommandSummary;
 pub use items::ItemLifecycle;
 pub use items::ItemStatus;
 pub use items::ItemSummary;
+pub use prewarm::EnvironmentSelection;
 pub use prewarm::ProjectEnvironment;
+pub use realtime::RealtimeConnection;
 pub use transcript::FileUpdate;
+pub use transcript::InventoryChange;
 pub use transcript::ItemDelta;
 pub use transcript::PatchKind;
 pub use transcript::PatchUpdate;
@@ -88,7 +95,6 @@ use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
-use codex_http_client::NetworkPolicy;
 use codex_http_client::RouteAwareClientPool;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -104,6 +110,8 @@ use tower::util::BoxCloneSyncService;
 use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MODEL_CATALOG_BYTES: usize = 1024 * 1024;
@@ -116,7 +124,7 @@ pub struct Client {
     grpc: Grpc<Transport>,
     http: HttpClient,
     model_catalog_url: Url,
-    policy: NetworkPolicy,
+    factory: HttpClientFactory,
     credentials: Credentials,
 }
 
@@ -179,6 +187,7 @@ impl Client {
             .without_redirects()
             .without_request_logging()
             .http2_prior_knowledge()
+            .http2_keep_alive(HTTP2_KEEP_ALIVE_INTERVAL, HTTP2_KEEP_ALIVE_TIMEOUT)
             .connect_timeout(Duration::from_secs(30));
         let http = if local_http {
             // Plaintext credentials must never leave loopback through an outbound proxy.
@@ -215,14 +224,25 @@ impl Client {
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
             http,
             model_catalog_url,
-            policy: factory.network_policy().clone(),
+            factory: factory.clone(),
             credentials,
         })
     }
 
     /// Recheck the bound account before delivering an already completed catalog read.
     pub fn model_catalog_is_current(&self) -> bool {
-        self.policy.acquire(&self.model_catalog_url).is_ok()
+        self.factory
+            .network_policy()
+            .acquire(&self.model_catalog_url)
+            .is_ok()
+    }
+
+    /// Whether the supplied account matches the credential pinned at connection time.
+    pub fn matches_account(&self, account_id: &str) -> bool {
+        self.credentials
+            .headers
+            .get(codex_http_client::CHATGPT_ACCOUNT_ID_HEADER)
+            .is_some_and(|bound| bound == account_id)
     }
 
     /// Reads one account-scoped REST catalog page through the native client's transport.
@@ -295,6 +315,52 @@ impl Client {
         Ok(())
     }
 
+    async fn read_thread_payload(&self, thread_id: &str) -> Result<Bytes, Error> {
+        self.raw_unary(
+            wire::ThreadIdRequest {
+                thread_id: thread_id.to_owned(),
+            },
+            "/oaiproto.codex_app_server_backend.ThreadService/ReadThread",
+        )
+        .await
+    }
+
+    /// Reads saved metadata, including for archived conversations, without attaching.
+    pub async fn read_thread(&self, thread_id: &str) -> Result<ThreadSnapshot, Error> {
+        let payload = self.read_thread_payload(thread_id).await?;
+        Self::decode_thread_response(payload, thread_id)
+    }
+
+    /// Reads the saved name without opening or replacing an attachment.
+    pub async fn read_thread_name(&self, thread_id: &str) -> Result<Option<String>, Error> {
+        let payload = self.read_thread_payload(thread_id).await?;
+        let thread = wire::ReadThreadResponse::decode(payload)
+            .map_err(|_| Error::InvalidResponse)?
+            .thread
+            .filter(|thread| thread.id.as_deref() == Some(thread_id))
+            .ok_or(Error::InvalidResponse)?;
+        Ok(thread.name)
+    }
+
+    /// Saves a conversation name without opening an attachment.
+    pub async fn set_thread_name(&self, thread_id: &str, name: &str) -> Result<(), MutationError> {
+        if thread_id.trim().is_empty() || name.trim().is_empty() {
+            return Err(MutationError::InvalidRequest);
+        }
+        let payload = self
+            .mutate(
+                wire::SetThreadNameRequest {
+                    thread_id: thread_id.to_owned(),
+                    name: name.to_owned(),
+                },
+                "/oaiproto.codex_app_server_backend.ThreadService/SetThreadName",
+            )
+            .await?;
+        wire::EmptyResponse::decode(payload)
+            .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?;
+        Ok(())
+    }
+
     /// Archives a conversation using the current account, without opening an attachment.
     pub async fn archive_thread(&self, thread_id: &str) -> Result<(), MutationError> {
         if thread_id.trim().is_empty() {
@@ -326,14 +392,15 @@ impl Client {
                 "/oaiproto.codex_app_server_backend.ThreadService/UnarchiveThread",
             )
             .await?;
-        let response = wire::UnarchiveResponse::decode(payload)
-            .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?;
-        let raw_thread = response
-            .thread
-            .ok_or(MutationError::OutcomeUnknown(Error::InvalidResponse))?;
-        let thread = ThreadSnapshot::decode(raw_thread).map_err(MutationError::OutcomeUnknown)?;
+        Self::decode_thread_response(payload, thread_id).map_err(MutationError::OutcomeUnknown)
+    }
+
+    fn decode_thread_response(payload: Bytes, thread_id: &str) -> Result<ThreadSnapshot, Error> {
+        let response =
+            wire::ThreadSnapshotResponse::decode(payload).map_err(|_| Error::InvalidResponse)?;
+        let thread = ThreadSnapshot::decode(response.thread.ok_or(Error::InvalidResponse)?)?;
         if thread.id != thread_id {
-            return Err(MutationError::OutcomeUnknown(Error::InvalidResponse));
+            return Err(Error::InvalidResponse);
         }
         Ok(thread)
     }

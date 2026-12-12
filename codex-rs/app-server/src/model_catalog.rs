@@ -63,7 +63,7 @@ impl ModelCatalog {
         self.config_manager.load_config_layers(cwd).await
     }
 
-    /// Marks catalog configuration stale after an account transition.
+    /// Reloads catalog configuration on the next read.
     pub(crate) async fn invalidate(&self) {
         self.state.lock().await.needs_reload = true;
     }
@@ -73,6 +73,23 @@ impl ModelCatalog {
         if state.config.model_provider_id == provider_id {
             state.needs_reload = true;
         }
+    }
+
+    /// Reuses the active catalog when it can serve the named provider.
+    pub(crate) async fn current_for_provider(
+        &self,
+        provider_id: &str,
+    ) -> Option<(Arc<Config>, SharedModelsManager)> {
+        {
+            let state = self.state.lock().await;
+            if !state.needs_reload {
+                return (state.config.model_provider_id == provider_id)
+                    .then(|| (Arc::clone(&state.config), Arc::clone(&state.models_manager)));
+            }
+        }
+        // A failed reload must not prevent the caller from resolving its explicit provider.
+        let (config, manager) = self.current().await.ok()?;
+        (config.model_provider_id == provider_id).then_some((config, manager))
     }
 
     #[expect(

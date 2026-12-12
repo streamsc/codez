@@ -3,7 +3,7 @@ use super::*;
 #[cfg(test)]
 use crate::linux_run_main::install_bwrap_signal_forwarders;
 #[cfg(test)]
-use crate::linux_run_main::wait_for_bwrap_child;
+use crate::linux_run_main::wait_for_child;
 #[cfg(test)]
 use codex_network_proxy::ManagedNetworkSandboxContext;
 #[cfg(test)]
@@ -25,28 +25,25 @@ fn read_only_file_system_policy() -> FileSystemSandboxPolicy {
     read_only_permission_profile().file_system_sandbox_policy()
 }
 
-#[test]
-fn detects_proc_mount_invalid_argument_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Invalid argument";
-    assert!(is_proc_mount_failure(stderr));
+#[test_case::test_case("/newroot/proc"; "older bubblewrap")]
+#[test_case::test_case("/proc"; "bubblewrap 0.12")]
+fn detects_proc_mount_failures(destination: &str) {
+    for error in [
+        "Invalid argument",
+        "Operation not permitted",
+        "Permission denied",
+    ] {
+        let stderr = format!("bwrap: Can't mount proc on {destination}: {error}\n");
+        assert!(is_proc_mount_failure(&stderr), "{stderr}");
+    }
 }
 
-#[test]
-fn detects_proc_mount_operation_not_permitted_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
-    assert!(is_proc_mount_failure(stderr));
-}
-
-#[test]
-fn detects_proc_mount_permission_denied_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Permission denied";
-    assert!(is_proc_mount_failure(stderr));
-}
-
-#[test]
-fn ignores_non_proc_mount_errors() {
-    let stderr = "bwrap: Can't bind mount /dev/null: Operation not permitted";
-    assert!(!is_proc_mount_failure(stderr));
+#[test_case::test_case("bwrap: Can't bind mount /dev/null: Operation not permitted"; "non proc mount")]
+#[test_case::test_case("bwrap: Can't mount proc on /proc-other: Operation not permitted"; "different destination")]
+#[test_case::test_case("bwrap: Can't mount proc on /proc: Limit exceeded (ENOSPC)"; "unhandled mount error")]
+#[test_case::test_case("bwrap: Can't mount proc on /newroot/proc: Limit exceeded (ENOSPC)\nbwrap: Permission denied"; "unrelated error on a different line")]
+fn ignores_unrelated_mount_errors(stderr: &str) {
+    assert!(!is_proc_mount_failure(stderr), "{stderr}");
 }
 
 #[test]
@@ -465,7 +462,7 @@ fn bwrap_signal_forwarder_terminates_child_and_keeps_parent_alive() {
         run_bwrap_signal_forwarder_test_supervisor();
     }
 
-    let status = wait_for_bwrap_child(supervisor_pid);
+    let (_, status) = wait_for_child(supervisor_pid);
     assert!(libc::WIFEXITED(status), "supervisor status: {status}");
     assert_eq!(libc::WEXITSTATUS(status), 0);
 }
@@ -492,7 +489,7 @@ fn run_bwrap_signal_forwarder_test_supervisor() -> ! {
         libc::raise(libc::SIGTERM);
     }
 
-    let status = wait_for_bwrap_child(child_pid);
+    let (_, status) = wait_for_child(child_pid);
     let child_terminated_by_sigterm =
         libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM;
     unsafe {
@@ -506,6 +503,7 @@ fn managed_proxy_inner_command_includes_route_spec() {
     for managed_network in [
         ManagedNetworkSandboxContext::default(),
         ManagedNetworkSandboxContext {
+            transparent_tcp: false,
             loopback_ports: vec![8080, 9090],
             allow_local_binding: true,
             allow_unix_sockets: vec!["/tmp/daemon.sock".to_string()],
@@ -513,6 +511,7 @@ fn managed_proxy_inner_command_includes_route_spec() {
         },
     ] {
         let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+            program: Path::new("/codex"),
             sandbox_policy_cwd: Path::new("/tmp"),
             command_cwd: Some(Path::new("/tmp/link")),
             permission_profile: &permission_profile,
@@ -566,6 +565,7 @@ fn malformed_managed_network_policy_is_rejected() {
 fn inner_command_includes_permission_profile_flag() {
     let permission_profile = read_only_permission_profile();
     let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        program: Path::new("/codex"),
         sandbox_policy_cwd: Path::new("/tmp"),
         command_cwd: Some(Path::new("/tmp/link")),
         permission_profile: &permission_profile,
@@ -585,6 +585,7 @@ fn inner_command_includes_permission_profile_flag() {
 fn non_managed_inner_command_omits_route_spec() {
     let permission_profile = read_only_permission_profile();
     let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        program: Path::new("/codex"),
         sandbox_policy_cwd: Path::new("/tmp"),
         command_cwd: Some(Path::new("/tmp/link")),
         permission_profile: &permission_profile,
@@ -604,6 +605,7 @@ fn managed_proxy_inner_command_requires_route_spec() {
     let result = std::panic::catch_unwind(|| {
         let permission_profile = read_only_permission_profile();
         build_inner_seccomp_command(InnerSeccompCommandArgs {
+            program: Path::new("/codex"),
             sandbox_policy_cwd: Path::new("/tmp"),
             command_cwd: Some(Path::new("/tmp/link")),
             permission_profile: &permission_profile,

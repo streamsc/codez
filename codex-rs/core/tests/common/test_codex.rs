@@ -19,6 +19,8 @@ use codex_agent_graph_store::AgentGraphStore;
 use codex_analytics::AnalyticsEventsClient;
 use codex_attachment_store::AttachmentStore;
 use codex_config::CloudConfigBundleLoader;
+use codex_config::ConfigLayerSource;
+use codex_config::ConfigLayerStack;
 use codex_core::CodexThread;
 pub use codex_core::StartThreadOptions;
 use codex_core::ThreadManager;
@@ -33,6 +35,7 @@ use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::RemoveOptions;
+use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionRegistry;
 use codex_extension_api::LoadInstructionsFuture;
 use codex_extension_api::UserInstructionsProvider;
@@ -170,6 +173,7 @@ pub fn environment_config_for_selection(
         windows_sandbox_type: permissions.windows_sandbox_type,
         use_legacy_landlock: config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: Vec::new(),
@@ -407,6 +411,7 @@ impl TestAuth {
 }
 
 pub struct TestCodexBuilder {
+    request_country: codex_protocol::RequestCountry,
     apps_tools_cache: codex_core::CodexAppsToolsCache,
     config_mutators: Vec<Box<ConfigMutator>>,
     thread_manager_configurer: Option<Box<dyn FnOnce(ThreadManager) -> ThreadManager + Send>>,
@@ -419,6 +424,7 @@ pub struct TestCodexBuilder {
     user_shell_override: Option<Shell>,
     exec_server_url: Option<String>,
     extensions: Arc<ExtensionRegistry<Config>>,
+    thread_extension_init: ExtensionDataInit,
     user_instructions_provider: Option<Arc<dyn UserInstructionsProvider>>,
     supports_openai_form_elicitation: bool,
     external_time_provider: Option<Arc<dyn TimeProvider>>,
@@ -432,6 +438,12 @@ pub struct TestCodexBuilder {
 }
 
 impl TestCodexBuilder {
+    /// Set the initial country when creating a new thread.
+    pub fn with_request_country(mut self, request_country: codex_protocol::RequestCountry) -> Self {
+        self.request_country = request_country;
+        self
+    }
+
     pub fn with_apps_tools_cache(mut self, cache: codex_core::CodexAppsToolsCache) -> Self {
         self.apps_tools_cache = cache;
         self
@@ -585,6 +597,12 @@ impl TestCodexBuilder {
 
     pub fn with_extensions(mut self, extensions: Arc<ExtensionRegistry<Config>>) -> Self {
         self.extensions = extensions;
+        self
+    }
+
+    /// Supply an attachment when starting the initial test thread.
+    pub fn with_thread_extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.thread_extension_init.insert(value);
         self
     }
 
@@ -807,7 +825,7 @@ impl TestCodexBuilder {
         #[cfg(not(target_os = "linux"))]
         let codex_linux_sandbox_exe = None;
         let local_runtime_paths = codex_exec_server::ExecServerRuntimeOptions::new(
-            std::env::current_exe()?,
+            crate::exec_server_helper_exe()?,
             codex_linux_sandbox_exe,
         )?;
         let environment_manager = Arc::new(if include_local_environment {
@@ -984,6 +1002,10 @@ impl TestCodexBuilder {
                 let environment_requests = if test_env.selection().cwd.infer_path_convention()
                     == Some(PathConvention::Windows)
                     && PathUri::from_abs_path(&config.cwd) != test_env.selection().cwd
+                    // Fixtures can disable execution even when the runner provides a Windows cwd.
+                    && environment_manager
+                        .get_environment(&test_env.selection().environment_id)
+                        .is_some()
                 {
                     let cwd = executor_path_uri(&config.cwd)?;
                     let mut selection = test_env.selection().clone();
@@ -995,7 +1017,9 @@ impl TestCodexBuilder {
                     None
                 };
                 Box::pin(thread_manager.start_thread(StartThreadOptions {
+                    request_country: self.request_country.clone(),
                     history_mode: self.history_mode,
+                    thread_extension_init: std::mem::take(&mut self.thread_extension_init),
                     client_mcp_extensions: client_mcp_extensions(),
                     environments: environment_requests,
                     ..StartThreadOptions::new(config.clone())
@@ -1070,6 +1094,24 @@ impl TestCodexBuilder {
 
         Ok((config, cwd))
     }
+}
+
+pub fn configure_scenario_catalog(config: &mut Config) {
+    // Keep the fixture independent of the checkout's project configuration.
+    let stack = &config.config_layer_stack;
+    config.config_layer_stack = ConfigLayerStack::new(
+        stack
+            .all_layers_low_to_high()
+            .filter(|layer| !matches!(&layer.name, ConfigLayerSource::Project { .. }))
+            .cloned()
+            .collect(),
+        stack.requirements().clone(),
+        stack.requirements_toml().clone(),
+    )
+    .expect("fixture config layers")
+    .with_cloud_config_binding(stack.cloud_config_binding().cloned());
+    config.model_catalog = Some(bundled_models_response().expect("bundled model catalog"));
+    config.cloud_skill_enabled = false;
 }
 
 fn ensure_test_model_catalog(config: &mut Config) -> Result<()> {
@@ -1565,6 +1607,7 @@ fn function_call_output<'a>(bodies: &'a [Value], call_id: &str) -> &'a Value {
 
 pub fn test_codex() -> TestCodexBuilder {
     TestCodexBuilder {
+        request_country: Default::default(),
         apps_tools_cache: Default::default(),
         thread_manager_configurer: None,
         config_mutators: vec![Box::new(|config| {
@@ -1587,6 +1630,7 @@ pub fn test_codex() -> TestCodexBuilder {
         user_shell_override: None,
         exec_server_url: None,
         extensions: empty_extension_registry(),
+        thread_extension_init: ExtensionDataInit::default(),
         user_instructions_provider: None,
         supports_openai_form_elicitation: false,
         external_time_provider: None,

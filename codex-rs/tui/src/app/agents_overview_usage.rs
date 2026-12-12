@@ -3,7 +3,6 @@
 //! pending billing results and disabled capability state.
 
 use super::App;
-use super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
 use super::background_requests::THREAD_USAGE_FETCH_TIMEOUT;
 use super::background_requests::fetch_thread_usage;
 use crate::app_event::AppEvent;
@@ -35,37 +34,45 @@ pub(super) struct AgentsOverviewUsage {
 }
 
 impl App {
+    pub(super) fn reset_agents_overview_usage_for_backend_switch(&mut self) {
+        self.threads.overview.usage.retain(|_, usage| {
+            usage.estimate = None;
+            usage.fetched_at = None;
+            usage.tokens.is_some()
+        });
+    }
+
     pub(super) fn refresh_agents_overview_usage(
         &mut self,
         app_server: &AppServerSession,
         frame_requester: FrameRequester,
     ) {
-        if self.reconnect.offline
-            || self.agents_overview.usage_disabled
-            || self.agents_overview.pending_usage.is_some()
+        if self.agents_overview.pending_usage.is_some()
             || !self.chat_widget.has_codex_backend_auth()
-            || !matches!(
-                self.chat_widget.current_plan_type(),
-                Some(
-                    PlanType::Ent26
-                        | PlanType::Business
-                        | PlanType::EnterpriseCbpUsageBased
-                        | PlanType::EnterpriseCbpAutomation
-                )
-            )
+            || !self
+                .chat_widget
+                .current_plan_type()
+                .is_some_and(PlanType::supports_thread_usage)
         {
             return;
         }
-        let Some(thread_id) = self
-            .chat_widget
-            .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-            .and_then(|index| self.agents_overview.visible_thread_ids.get(index))
-            .copied()
-        else {
+        let Some(thread_id) = self.overview_selected_thread_id() else {
             return;
         };
+        let owner = app_server.backend_id();
+        // The plan used to format usage belongs to the displayed backend.
+        if self
+            .backend_registry
+            .owner(thread_id)
+            .is_some_and(|thread_owner| thread_owner != owner)
+            || self.reconnect.offline
+            || self.agents_overview.usage_disabled
+        {
+            return;
+        }
         if let Some(age) = self
-            .agents_overview
+            .threads
+            .overview
             .usage
             .get(&thread_id)
             .and_then(|usage| usage.fetched_at)
@@ -105,10 +112,14 @@ impl App {
             return;
         }
         self.agents_overview.pending_usage = None;
-        if self.agents_overview.threads.contains_key(&thread_id)
-            || self.agents_overview.search_matches.contains_key(&thread_id)
+        if self.threads.overview.threads.contains_key(&thread_id)
+            || self
+                .threads
+                .overview
+                .search_matches
+                .contains_key(&thread_id)
         {
-            let usage = self.agents_overview.usage.entry(thread_id).or_default();
+            let usage = self.threads.overview.usage.entry(thread_id).or_default();
             usage.fetched_at = Some(Instant::now());
             match result {
                 Ok(ThreadUsageOutcome::Available(mut estimate))
@@ -136,9 +147,12 @@ impl App {
                     usage.estimate = Some(estimate);
                 }
                 Ok(ThreadUsageOutcome::Disabled) => {
+                    let owner = self.app_server_backend_id;
                     self.agents_overview.usage_disabled = true;
-                    for usage in self.agents_overview.usage.values_mut() {
-                        usage.estimate = None;
+                    for (id, usage) in &mut self.threads.overview.usage {
+                        if self.backend_registry.owner(*id).or(owner) == owner {
+                            usage.estimate = None;
+                        }
                     }
                 }
                 Ok(ThreadUsageOutcome::Available(_)) | Err(_) => {}
@@ -186,7 +200,9 @@ pub(super) fn usage_lines(
     }
     if let Some(estimate) = &usage.estimate {
         let mut values = Vec::new();
-        if plan_type != Some(PlanType::Ent26) && estimate.estimated_usage_credits_micros >= 0 {
+        if !plan_type.is_some_and(PlanType::has_native_usd_thread_usage)
+            && estimate.estimated_usage_credits_micros >= 0
+        {
             values.push(format!(
                 "{} credits",
                 format_credit_micros(estimate.estimated_usage_credits_micros)

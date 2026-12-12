@@ -123,7 +123,7 @@ def test_packaged_executor_initializes_and_enforces_sandbox(
         .strip()
         .split()[-1]
     )
-    assert version == package.run("--version").stdout.strip().split()[-1]
+    assert version == package.cli_version_banner.strip().split()[-1]
     with (
         ThreadPoolExecutor(max_workers=1) as reader,
         subprocess.Popen(

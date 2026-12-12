@@ -47,11 +47,11 @@ async fn device_login_presents_prompt_and_persists_grant() {
     assert_ne!(sign_in_id, "previous-grant");
 }
 
-async fn mount_device_challenge(server: &MockServer, verification_uri: &str) {
+async fn mount_device_challenge(server: &MockServer, verification_uri: &str, user_code: &str) {
     Mock::given(method("POST"))
         .and(path("/devicecode"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "device_code": "secret-device-code", "user_code": "ABCD-EFGH",
+            "device_code": "secret-device-code", "user_code": user_code,
             "verification_uri": verification_uri, "expires_in": 60,
         })))
         .expect(1)
@@ -62,7 +62,7 @@ async fn mount_device_challenge(server: &MockServer, verification_uri: &str) {
 #[tokio::test]
 async fn device_login_rejects_an_insecure_verification_link_before_showing_the_code() {
     let server = MockServer::start().await;
-    mount_device_challenge(&server, "http://sso.example/activate").await;
+    mount_device_challenge(&server, "http://sso.example/activate", "ABCD-EFGH").await;
     let (client, _home) = client(device_config(&server), Default::default());
     let error = client
         .login_with_device_code(std::future::pending(), |_| {
@@ -72,14 +72,60 @@ async fn device_login_rejects_an_insecure_verification_link_before_showing_the_c
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "The gateway returned an invalid device verification URL"
+        "The authorization server returned an invalid device verification URL"
     );
+}
+
+#[tokio::test]
+async fn device_login_rejects_terminal_controls_before_showing_the_code() {
+    let server = MockServer::start().await;
+    mount_device_challenge(&server, "https://sso.example/activate", "AB\x1b[2JCD").await;
+    let (client, _home) = client(device_config(&server), Default::default());
+    let error = client
+        .login_with_device_code(std::future::pending(), |_| panic!("unsafe code shown"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn browser_fallback_requires_an_opt_in_and_an_unsupported_device_grant() {
+    let browser: fn(&str) = |url| complete_browser_authorization(&url.parse().unwrap());
+    for (status, code, fallback, succeeds) in [
+        (400, "unsupported_grant_type", Some(browser), true),
+        (400, "unauthorized_client", Some(browser), true),
+        (400, "unauthorized_client", None, false),
+        (400, "access_denied", Some(browser), false),
+        (503, "unsupported_grant_type", Some(browser), false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path("/devicecode"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"error": code})))
+            .mount(&server)
+            .await;
+        Mock::given(body_string_contains("grant_type=authorization_code"))
+            .respond_with(approved_device_tokens())
+            .expect(u64::from(succeeds))
+            .mount(&server)
+            .await;
+        let (client, _home) = client(device_config(&server), Default::default());
+        let attempt = client.start_login_if_required().await.unwrap().unwrap();
+        let result = attempt
+            .login_with_device_code(
+                std::future::pending(),
+                |_| panic!("unexpected code"),
+                fallback,
+                "sign-in failed",
+            )
+            .await;
+        assert_eq!(result.is_ok(), succeeds, "{code}: {result:?}");
+    }
 }
 
 #[tokio::test]
 async fn device_login_reports_network_policy_denial_for_either_endpoint() {
     let server = MockServer::start().await;
-    mount_device_challenge(&server, "https://sso.example/activate").await;
+    mount_device_challenge(&server, "https://sso.example/activate", "ABCD-EFGH").await;
     let config = device_config(&server);
     for allowed in [
         config.token_url.as_str(),
@@ -137,10 +183,28 @@ async fn device_login_can_be_canceled_while_waiting_for_approval() {
         .set_body_json(json!({"error": "authorization_pending"}))
         .set_delay(Duration::from_secs(30));
     let token_request = mount_device_code_grant(&server, pending).await;
-    let (client, home) = client(device_config(&server), Default::default());
+    let keyring = Arc::new(MockKeyringStore::default());
+    let (device, home) = client(device_config(&server), keyring.clone());
+    let browser = OAuthSessionManager::new(
+        config(&server),
+        home.path().to_path_buf(),
+        transport_default_auth_route_config().http_client_factory(),
+        keyring,
+    )
+    .unwrap();
 
     let cancel = async {
         token_request.wait_until_satisfied().await;
+        let error = browser
+            .login_with_browser(std::future::pending(), |_| {
+                panic!("unexpected browser prompt")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.get_ref().and_then(|error| error.downcast_ref()),
+            Some(&crate::OAuthSessionError::LoginInProgress),
+        );
         // Another Codex process can use the credential store while the user decides.
         let _store = super::super::storage::lock_credentials(home.path())
             .await
@@ -148,9 +212,15 @@ async fn device_login_can_be_canceled_while_waiting_for_approval() {
     };
     let result = tokio::time::timeout(
         Duration::from_secs(15),
-        client.login_with_device_code(cancel, |_| {}),
+        device.login_with_device_code(cancel, |_| {}),
     )
     .await
     .expect("cancel should finish while the issuer is still waiting");
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+
+    let cancel = tokio::sync::Notify::new();
+    let retry = browser
+        .login_with_browser(cancel.notified(), |_| cancel.notify_one())
+        .await;
+    assert_eq!(retry.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
 }

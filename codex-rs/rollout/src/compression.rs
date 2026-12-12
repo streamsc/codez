@@ -45,9 +45,8 @@ impl RolloutCompressionTrigger {
 
 /// Starts a best-effort background job that compresses cold local rollout files.
 ///
-/// The worker is fire-and-forget: failures are logged, startup is not blocked,
-/// and a run marker under `codex_home` prevents overlapping or too-frequent
-/// compression runs from the same local store.
+/// The worker runs in the background and logs failures. The maintenance lock
+/// prevents overlapping runs, and a completed pass leaves a cooldown marker.
 pub fn spawn_rollout_compression_worker(codex_home: PathBuf, trigger: RolloutCompressionTrigger) {
     worker::spawn(codex_home, trigger)
 }
@@ -366,6 +365,9 @@ mod worker {
     use super::metrics;
     use super::path;
 
+    // Older workers could release the maintenance lock while a blocking job was still writing.
+    // Only jobs that hold the lock through publication use this prefix.
+    const LOCKED_TEMP_PREFIX: &str = "rollout-compress-locked-";
     const TEMP_SUFFIX: &str = ".tmp";
     const COMPRESSION_LEVEL: i32 = 3;
     const MIN_ROLLOUT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -375,6 +377,13 @@ mod worker {
     const RUN_MARKER_FILE_NAME: &str = "rollout-compression.lock";
     const MAX_CONCURRENT_COMPRESSION_JOBS: usize = 2;
     const MAX_METADATA_WARNINGS_PER_RUN: usize = 5;
+
+    // Blocking jobs can outlive cancellation of the async worker. Keep ownership until
+    // every job has published or dropped its temporary file.
+    struct CompressionPass {
+        _maintenance: crate::RolloutMaintenanceGuard,
+        writer_locks: crate::WriterLockCoordinator,
+    }
 
     #[derive(Default)]
     struct CompressionStats {
@@ -388,58 +397,45 @@ mod worker {
         time_budget_exhausted: bool,
     }
 
-    pub(super) struct CompressionRunMarker {
-        path: PathBuf,
-        remove_on_drop: bool,
-    }
-
-    impl CompressionRunMarker {
-        pub(super) fn try_claim(codex_home: &Path) -> io::Result<Option<Self>> {
-            let marker_dir = codex_home.join(".tmp");
-            std::fs::create_dir_all(marker_dir.as_path())?;
-            let path = marker_dir.join(RUN_MARKER_FILE_NAME);
-            match create_run_marker_file(path.as_path()) {
-                Ok(()) => return Ok(Some(Self::new(path))),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            }
-
-            let stale = std::fs::metadata(path.as_path())
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .is_some_and(|age| age >= RUN_MARKER_STALE_AFTER);
-            if !stale {
-                return Ok(None);
-            }
-            match std::fs::remove_file(path.as_path()) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            match create_run_marker_file(path.as_path()) {
-                Ok(()) => Ok(Some(Self::new(path))),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-                Err(err) => Err(err),
-            }
+    impl CompressionStats {
+        fn scanned_file(&mut self, trigger: RolloutCompressionTrigger) {
+            self.scanned = self.scanned.saturating_add(1);
+            metrics::file(trigger, "scanned");
         }
 
-        fn new(path: PathBuf) -> Self {
-            Self {
-                path,
-                remove_on_drop: true,
+        fn measured_file(
+            &mut self,
+            trigger: RolloutCompressionTrigger,
+            duration: Duration,
+            measurement: CompressionMeasurement,
+        ) {
+            let outcome = measurement.outcome;
+            match outcome {
+                CompressionOutcome::Compressed => {
+                    self.compressed = self.compressed.saturating_add(1)
+                }
+                CompressionOutcome::SkippedNotCold
+                | CompressionOutcome::SkippedBusy
+                | CompressionOutcome::SkippedChanged
+                | CompressionOutcome::SkippedAlreadyCompressed => {
+                    self.skipped = self.skipped.saturating_add(1)
+                }
             }
-        }
-
-        pub(super) fn persist(mut self) {
-            self.remove_on_drop = false;
-        }
-    }
-
-    impl Drop for CompressionRunMarker {
-        fn drop(&mut self) {
-            if self.remove_on_drop {
-                let _ = std::fs::remove_file(self.path.as_path());
+            metrics::file(trigger, outcome.tag());
+            metrics::file_duration(trigger, outcome.tag(), duration);
+            if let Some(source_bytes) = measurement.source_bytes {
+                metrics::source_bytes(trigger, outcome.tag(), source_bytes);
+            }
+            if let Some(compressed_bytes) = measurement.compressed_bytes {
+                metrics::compressed_bytes(trigger, outcome.tag(), compressed_bytes);
+                if let Some(source_bytes) = measurement.source_bytes {
+                    metrics::compression_ratio(
+                        trigger,
+                        outcome.tag(),
+                        source_bytes,
+                        compressed_bytes,
+                    );
+                }
             }
         }
     }
@@ -467,7 +463,7 @@ mod worker {
         codex_home: PathBuf,
         trigger: RolloutCompressionTrigger,
     ) -> io::Result<()> {
-        let Some(_maintenance_guard) =
+        let Some(maintenance_guard) =
             crate::try_acquire_rollout_maintenance_lock(codex_home.as_path())
                 .inspect_err(|err| FailureMetric::Run(trigger).record("maintenance_lock", err))?
         else {
@@ -478,27 +474,33 @@ mod worker {
             );
             return Ok(());
         };
-        let marker = match CompressionRunMarker::try_claim(codex_home.as_path()) {
-            Ok(Some(marker)) => marker,
-            Ok(None) => {
+        let marker_path = codex_home.join(".tmp").join(RUN_MARKER_FILE_NAME);
+        match std::fs::metadata(&marker_path).and_then(|metadata| metadata.modified()) {
+            Ok(modified) if modified.elapsed().unwrap_or_default() < RUN_MARKER_STALE_AFTER => {
                 metrics::run(trigger, "skipped_already_running");
                 debug!(
-                    "rollout compression worker recently ran or is already running for {}",
+                    "rollout compression worker recently ran for {}",
                     codex_home.display()
                 );
                 return Ok(());
             }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 FailureMetric::Run(trigger).record("run_marker", &err);
                 return Err(err);
             }
-        };
+        }
 
         metrics::run(trigger, "started");
+        let run_started_at = SystemTime::now();
         let started_at = Instant::now();
-        let writer_locks = Arc::new(crate::WriterLockCoordinator::new(&codex_home));
         let mut stage = "temp_cleanup";
         let result = async {
+            let pass = Arc::new(CompressionPass {
+                _maintenance: maintenance_guard,
+                writer_locks: crate::WriterLockCoordinator::new(&codex_home),
+            });
             let mut stats = CompressionStats {
                 cleanup_errors: cleanup_stale_temps(codex_home.as_path(), trigger).await?,
                 ..Default::default()
@@ -512,15 +514,28 @@ mod worker {
                     stats.time_budget_exhausted = true;
                     break;
                 }
-                compress_rollouts_in_root(
-                    root.as_path(),
-                    started_at,
-                    &mut stats,
-                    &writer_locks,
-                    trigger,
-                )
-                .await?;
+                compress_rollouts_in_root(root.as_path(), started_at, &mut stats, &pass, trigger)
+                    .await?;
             }
+
+            // Publish only completed passes, but keep measuring the cooldown from the start.
+            stage = "run_marker";
+            // The maintenance lock makes it safe to reclaim a previous interrupted write.
+            let pending = marker_path.with_extension("pending");
+            if let Err(err) = std::fs::remove_file(&pending)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err);
+            }
+            let mut marker = File::create_new(&pending)?;
+            writeln!(
+                marker,
+                "pid={} started_at={run_started_at:?}",
+                std::process::id()
+            )?;
+            marker.set_modified(run_started_at)?;
+            drop(marker);
+            std::fs::rename(pending, marker_path)?;
             Ok::<_, io::Error>(stats)
         }
         .await;
@@ -570,21 +585,6 @@ mod worker {
         ];
         metrics::counter(metrics::RUN_COUNTER, &tags);
         metrics::duration_histogram(metrics::RUN_DURATION_HISTOGRAM, started_at.elapsed(), &tags);
-        marker.persist();
-        Ok(())
-    }
-
-    fn create_run_marker_file(path: &Path) -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        writeln!(
-            file,
-            "pid={} started_at={:?}",
-            std::process::id(),
-            SystemTime::now()
-        )?;
         Ok(())
     }
 
@@ -592,7 +592,7 @@ mod worker {
         root: &Path,
         started_at: Instant,
         stats: &mut CompressionStats,
-        writer_locks: &Arc<crate::WriterLockCoordinator>,
+        pass: &Arc<CompressionPass>,
         trigger: RolloutCompressionTrigger,
     ) -> io::Result<()> {
         if !tokio::fs::try_exists(root)
@@ -670,6 +670,25 @@ mod worker {
                     metrics::file(trigger, "skipped_unreadable_meta");
                     continue;
                 };
+                // Recent files cannot be compressed. Only open the header for a
+                // possible candidate; the job rechecks its age before encoding.
+                let checked_at = Instant::now();
+                if let Ok(metadata) = entry.metadata().await
+                    && let Ok(modified) = metadata.modified()
+                    && !is_cold(modified)
+                {
+                    stats.scanned_file(trigger);
+                    stats.measured_file(
+                        trigger,
+                        checked_at.elapsed(),
+                        CompressionMeasurement::new(
+                            CompressionOutcome::SkippedNotCold,
+                            Some(metadata.len()),
+                            /*compressed_bytes*/ None,
+                        ),
+                    );
+                    continue;
+                }
                 let thread_id = match crate::read_session_meta_line(path.as_path()).await {
                     Ok(metadata) => metadata.meta.id,
                     Err(err) => {
@@ -716,17 +735,16 @@ mod worker {
                         continue;
                     }
                 };
-                stats.scanned = stats.scanned.saturating_add(1);
-                metrics::file(trigger, "scanned");
+                stats.scanned_file(trigger);
                 while jobs.len() >= MAX_CONCURRENT_COMPRESSION_JOBS {
                     collect_next_compression_job(&mut jobs, stats, trigger).await;
                 }
-                let writer_locks = Arc::clone(writer_locks);
+                let pass = Arc::clone(pass);
                 jobs.spawn_blocking(move || {
                     let started_at = Instant::now();
                     let result = compress_rollout_if_cold_blocking(
                         path.as_path(),
-                        &writer_locks,
+                        &pass,
                         thread_id,
                         trigger,
                     );
@@ -807,34 +825,7 @@ mod worker {
         };
         match result {
             Ok((_, duration, Ok(measurement))) => {
-                let outcome = measurement.outcome;
-                match outcome {
-                    CompressionOutcome::Compressed => {
-                        stats.compressed = stats.compressed.saturating_add(1);
-                    }
-                    CompressionOutcome::SkippedNotCold
-                    | CompressionOutcome::SkippedBusy
-                    | CompressionOutcome::SkippedChanged
-                    | CompressionOutcome::SkippedAlreadyCompressed => {
-                        stats.skipped = stats.skipped.saturating_add(1);
-                    }
-                }
-                metrics::file(trigger, outcome.tag());
-                metrics::file_duration(trigger, outcome.tag(), duration);
-                if let Some(source_bytes) = measurement.source_bytes {
-                    metrics::source_bytes(trigger, outcome.tag(), source_bytes);
-                }
-                if let Some(compressed_bytes) = measurement.compressed_bytes {
-                    metrics::compressed_bytes(trigger, outcome.tag(), compressed_bytes);
-                    if let Some(source_bytes) = measurement.source_bytes {
-                        metrics::compression_ratio(
-                            trigger,
-                            outcome.tag(),
-                            source_bytes,
-                            compressed_bytes,
-                        );
-                    }
-                }
+                stats.measured_file(trigger, duration, measurement);
             }
             Ok((path, duration, Err(err))) => {
                 stats.failed = stats.failed.saturating_add(1);
@@ -852,7 +843,7 @@ mod worker {
 
     fn compress_rollout_if_cold_blocking(
         path: &Path,
-        writer_locks: &Arc<crate::WriterLockCoordinator>,
+        pass: &CompressionPass,
         thread_id: codex_protocol::ThreadId,
         trigger: RolloutCompressionTrigger,
     ) -> io::Result<CompressionMeasurement> {
@@ -885,7 +876,7 @@ mod worker {
         std::fs::create_dir_all(temp_dir)
             .inspect_err(|err| FailureMetric::File(trigger).record("prepare_directory", err))?;
         let mut temp_file = tempfile::Builder::new()
-            .prefix("rollout-compress-")
+            .prefix(LOCKED_TEMP_PREFIX)
             .suffix(TEMP_SUFFIX)
             .tempfile_in(temp_dir)
             .inspect_err(|err| FailureMetric::File(trigger).record("create_temp", err))?;
@@ -924,7 +915,8 @@ mod worker {
 
         // Encoding and verification do not block writers. Coordination prevents writer
         // acquisition while we recheck, publish, and remove the original file.
-        let Some(_publication_guard) = writer_locks
+        let Some(_publication_guard) = pass
+            .writer_locks
             .try_acquire_for_publication(thread_id)
             .inspect_err(|err| FailureMetric::File(trigger).record("writer_lock", err))?
         else {
@@ -1004,13 +996,14 @@ mod worker {
             #[cfg(unix)]
             change_time: (metadata.ctime(), metadata.ctime_nsec()),
         };
-        let age = SystemTime::now()
-            .duration_since(modified)
-            .unwrap_or(Duration::ZERO);
-        if age < MIN_ROLLOUT_AGE {
+        if !is_cold(modified) {
             return Ok(ColdFileState::NotCold(Some(state)));
         }
         Ok(ColdFileState::Cold(state))
+    }
+
+    fn is_cold(modified: SystemTime) -> bool {
+        modified.elapsed().unwrap_or_default() >= MIN_ROLLOUT_AGE
     }
 
     fn same_file_state(path: &Path, expected: &FileState) -> io::Result<bool> {
@@ -1110,22 +1103,21 @@ mod worker {
                     continue;
                 }
                 if file_type.is_file()
-                    && path
-                        .file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(|name| name.ends_with(TEMP_SUFFIX))
+                    && let Some(name) = path.file_name().and_then(OsStr::to_str)
+                    && name.ends_with(TEMP_SUFFIX)
                 {
-                    let stale = entry
-                        .metadata()
-                        .await
-                        .and_then(|metadata| metadata.modified())
-                        .inspect_err(|err| {
-                            errors = true;
-                            FailureMetric::TempCleanup(trigger).record("read_metadata", err);
-                        })
-                        .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                        .is_some_and(|age| age >= TEMP_FILE_STALE_AFTER);
+                    let stale = name.starts_with(LOCKED_TEMP_PREFIX)
+                        || entry
+                            .metadata()
+                            .await
+                            .and_then(|metadata| metadata.modified())
+                            .inspect_err(|err| {
+                                errors = true;
+                                FailureMetric::TempCleanup(trigger).record("read_metadata", err);
+                            })
+                            .ok()
+                            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                            .is_some_and(|age| age >= TEMP_FILE_STALE_AFTER);
                     if !stale {
                         continue;
                     }

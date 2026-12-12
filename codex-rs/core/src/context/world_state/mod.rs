@@ -1,3 +1,4 @@
+mod additional_context;
 mod agents_md;
 mod apps_instructions;
 mod collaboration_mode;
@@ -41,30 +42,39 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) use additional_context::ActiveInputContext;
+pub(crate) use additional_context::AdditionalContextState;
 pub(crate) use agents_md::AgentsMdState;
 pub(crate) use apps_instructions::AppsInstructionsState;
 pub(crate) use collaboration_mode::CollaborationModeState;
 pub(crate) use command_sessions::CommandSession;
 pub(crate) use command_sessions::CommandSessionStatus;
 pub(crate) use command_sessions::CommandSessionsState;
-pub(crate) use command_sessions::DisabledCommandSessionsState;
 pub(crate) use compact_permissions::CompactPermissionsState;
 pub(crate) use context_window_guidance::ContextWindowGuidanceState;
+pub(crate) use environment::EnvironmentContextMode;
+pub(crate) use environment::EnvironmentInfo;
+pub(crate) use environment::EnvironmentState;
 pub(crate) use environment::EnvironmentsState;
 use environment::RenderedEnvironments;
 pub(crate) use environment::format_agent_paths;
+pub(crate) use environment::network_from_turn_context;
 pub(crate) use environments_instructions::EnvironmentsInstructionsState;
 pub(crate) use managed_developer_instructions::ManagedDeveloperInstructions;
 pub(crate) use managed_developer_instructions::ManagedDeveloperInstructionsState;
 pub(crate) use managed_developer_instructions::validate_managed_developer_instructions;
 pub(crate) use model::ModelInstructionsState;
+pub(crate) use model_catalog::ModelCatalogChange;
 pub(crate) use model_catalog::ModelCatalogState;
 pub(crate) use multi_agent_mode::MultiAgentModeState;
 pub(crate) use multi_agent_usage_hint::MultiAgentUsageHintState;
+pub(crate) use permissions::PermissionDescription;
 pub(crate) use permissions::PermissionsState;
 pub(crate) use persistent_mode::PersistentModeState;
+pub(crate) use persistent_mode::PersistentTurnBudgetState;
 pub(crate) use plugins_instructions::PluginsInstructionsState;
 pub(crate) use realtime::RealtimeState;
+pub(crate) use tools::NamespaceFormat;
 pub(crate) use tools::ToolsState;
 pub(crate) use top_level_tools::IncrementalToolsUpdate;
 pub(crate) use top_level_tools::TopLevelToolsState;
@@ -132,6 +142,13 @@ impl WorldStateUpdate {
         self
     }
 
+    pub(crate) fn item(item: ResponseItem) -> Self {
+        Self {
+            placement: Placement::Standalone,
+            content: WorldStateUpdateContent::Item(Box::new(item)),
+        }
+    }
+
     pub(crate) fn prefix_item(item: ResponseItem) -> Self {
         Self {
             placement: Placement::Prefix,
@@ -171,7 +188,15 @@ trait ErasedWorldStateSection: Send + Sync {
 
     fn matches_retained_fragment(&self, role: &str, text: &str) -> bool;
 
-    fn render_diff(&self, previous: PreviousSectionState<'_, Value>) -> SectionTransition;
+    fn needs_latest_fragment(&self) -> bool {
+        false
+    }
+
+    fn render_diff(
+        &self,
+        previous: PreviousSectionState<'_, Value>,
+        retained: Option<&str>,
+    ) -> SectionTransition;
 }
 
 fn section_snapshot<S: WorldStateSection>(section: &S, snapshot: S::Snapshot) -> Option<Value> {
@@ -213,7 +238,15 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
         S::matches_retained_fragment(role, text)
     }
 
-    fn render_diff(&self, previous: PreviousSectionState<'_, Value>) -> SectionTransition {
+    fn needs_latest_fragment(&self) -> bool {
+        S::NEEDS_LATEST_FRAGMENT
+    }
+
+    fn render_diff(
+        &self,
+        previous: PreviousSectionState<'_, Value>,
+        retained: Option<&str>,
+    ) -> SectionTransition {
         let typed_snapshot;
         let previous = match previous {
             PreviousSectionState::Known(previous) => {
@@ -236,7 +269,7 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
             PreviousSectionState::Absent => PreviousSectionState::Absent,
             PreviousSectionState::Unknown => PreviousSectionState::Unknown,
         };
-        let (snapshot, updates) = WorldStateSection::render_diff(self, previous);
+        let (snapshot, updates) = self.render_retained_diff(previous, retained);
         (
             snapshot.map(|snapshot| section_snapshot(self, snapshot).unwrap_or(Value::Null)),
             updates,
@@ -263,7 +296,11 @@ impl ErasedWorldStateSection for ExtensionWorldStateSection {
         self.0.matches_retained_fragment(role, text)
     }
 
-    fn render_diff(&self, previous: PreviousSectionState<'_, Value>) -> SectionTransition {
+    fn render_diff(
+        &self,
+        previous: PreviousSectionState<'_, Value>,
+        _retained: Option<&str>,
+    ) -> SectionTransition {
         let previous = match previous {
             PreviousSectionState::Absent => PreviousWorldStateSection::Absent,
             PreviousSectionState::Unknown => PreviousWorldStateSection::Unknown,
@@ -350,6 +387,17 @@ pub(crate) trait WorldStateSection: Send + Sync + 'static {
     const ID: &'static str;
     type Snapshot: DeserializeOwned + Serialize;
 
+    /// Whether history recovery needs the most recent match instead of any match.
+    const NEEDS_LATEST_FRAGMENT: bool = false;
+
+    fn render_retained_diff(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+        _retained: Option<&str>,
+    ) -> SectionTransition<Self::Snapshot> {
+        self.render_diff(previous)
+    }
+
     /// Whether the section contributes comparison state to persisted rollouts.
     fn should_persist(&self) -> bool {
         true
@@ -393,10 +441,14 @@ pub(crate) trait WorldStateSection: Send + Sync + 'static {
 pub(crate) struct WorldStateHash(String);
 
 impl WorldStateHash {
+    fn from_text(text: &str) -> Self {
+        Self(format!("{:x}", Sha1::digest(text.as_bytes())))
+    }
+
     pub(crate) fn from_json(value: &Value) -> Self {
         let mut value = value.clone();
         value.sort_all_objects();
-        Self(format!("{:x}", Sha1::digest(value.to_string().as_bytes())))
+        Self::from_text(&value.to_string())
     }
 
     pub(crate) fn from_fragment(fragment: &(impl ContextualUserFragment + ?Sized)) -> Self {
@@ -552,9 +604,8 @@ enum RenderScope {
 }
 
 impl WorldState {
-    /// Read the roster only when rendering an environment fragment. If the read fails,
-    /// keep rendering the rest of the fragment.
-    pub(crate) async fn resolve_host_roster(&self, updates: &mut [WorldStateUpdate]) {
+    /// Attach the host roster before discarding empty environment updates.
+    pub(crate) async fn resolve_host_roster(&self, updates: &mut Vec<WorldStateUpdate>) {
         if let Some(reader) = &self.host_roster_reader
             && let Some(environment) =
                 updates
@@ -574,6 +625,10 @@ impl WorldState {
                 Err(_) => tracing::warn!("failed to read host agent roster for prompt context"),
             }
         }
+        updates.retain(|update| match &update.content {
+            WorldStateUpdateContent::Environment(environment) => !environment.is_empty(),
+            WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => true,
+        });
     }
 
     pub(crate) fn full_context_excluded_section_ids(
@@ -618,9 +673,24 @@ impl WorldState {
         (snapshot, updates)
     }
 
+    /// Render a single input-driven section without dropping unrelated step state.
+    pub(crate) fn render_section<'a, S: WorldStateSection>(
+        section: S,
+        previous: Option<&WorldStateSnapshot>,
+        items: impl IntoIterator<Item = &'a ResponseItem, IntoIter: DoubleEndedIterator> + Clone,
+    ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
+        let mut state = Self::default();
+        state.add_section(section);
+        let (current, updates) = state.render_history_diff(previous, items);
+        let mut snapshot = previous.cloned().unwrap_or_default();
+        snapshot.remove_section(S::ID);
+        snapshot.sections.extend(current.sections);
+        (snapshot, updates)
+    }
+
     pub(crate) fn render_full(&self) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         self.render_with(RenderScope::FullContext, /*stored*/ None, |_, _| {
-            PreviousSectionState::Absent
+            (PreviousSectionState::Absent, None)
         })
     }
 
@@ -628,22 +698,48 @@ impl WorldState {
     pub(crate) fn render_history_diff<'a>(
         &self,
         previous: Option<&WorldStateSnapshot>,
-        items: impl IntoIterator<Item = &'a ResponseItem> + Clone,
+        items: impl IntoIterator<Item = &'a ResponseItem, IntoIter: DoubleEndedIterator> + Clone,
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         self.render_with(RenderScope::HistoryDiff, previous, |id, section| {
-            if let Some(previous) = previous.and_then(|previous| previous.section(id)) {
-                if section.has_retained_fragment_matcher()
-                    && !has_retained_fragment(items.clone(), section)
-                {
-                    PreviousSectionState::Absent
-                } else {
-                    PreviousSectionState::Known(previous)
-                }
-            } else if has_legacy_fragment(items.clone(), section) {
-                PreviousSectionState::Unknown
-            } else {
-                PreviousSectionState::Absent
+            let stored = previous.and_then(|previous| previous.section(id));
+            if let Some(stored) = stored
+                && !section.has_retained_fragment_matcher()
+            {
+                return (PreviousSectionState::Known(stored), None);
             }
+            let matches = |role: &str, text: &str| {
+                if stored.is_some() {
+                    section.matches_retained_fragment(role, text)
+                } else {
+                    section.matches_legacy_fragment(role, text)
+                }
+            };
+            let mut fragments = items
+                .clone()
+                .into_iter()
+                .filter_map(|item| match item {
+                    ResponseItem::Message { role, content, .. } => Some((role, content)),
+                    _ => None,
+                })
+                .flat_map(|(role, content)| {
+                    content.iter().filter_map(move |item| match item {
+                        ContentItem::InputText { text } if matches(role, text) => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    })
+                });
+            let retained = if section.needs_latest_fragment() {
+                fragments.next_back()
+            } else {
+                fragments.next()
+            };
+            let state = match (stored, retained) {
+                (_, None) => PreviousSectionState::Absent,
+                (None, Some(_)) => PreviousSectionState::Unknown,
+                (Some(stored), Some(_)) => PreviousSectionState::Known(stored),
+            };
+            (state, retained)
         })
     }
 
@@ -651,7 +747,10 @@ impl WorldState {
         &self,
         scope: RenderScope,
         stored: Option<&WorldStateSnapshot>,
-        mut previous: impl FnMut(&str, &dyn ErasedWorldStateSection) -> PreviousSectionState<'a, Value>,
+        mut previous: impl FnMut(
+            &str,
+            &dyn ErasedWorldStateSection,
+        ) -> (PreviousSectionState<'a, Value>, Option<&'a str>),
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut snapshot = WorldStateSnapshot::default();
         let mut updates = Vec::new();
@@ -659,8 +758,8 @@ impl WorldState {
             if matches!(scope, RenderScope::FullContext) && !section.include_in_full_context() {
                 continue;
             }
-            let prior = previous(id, section.as_ref());
-            let (section_snapshot, section_updates) = section.render_diff(prior);
+            let (prior, retained) = previous(id, section.as_ref());
+            let (section_snapshot, section_updates) = section.render_diff(prior, retained);
             // A skipped snapshot retains stored state even if history required a fresh render.
             let section_snapshot = section_snapshot
                 .or_else(|| stored.and_then(|snapshot| snapshot.section(id)).cloned());
@@ -673,44 +772,6 @@ impl WorldState {
         }
         (snapshot, updates)
     }
-}
-
-fn has_retained_fragment<'a>(
-    items: impl IntoIterator<Item = &'a ResponseItem>,
-    section: &dyn ErasedWorldStateSection,
-) -> bool {
-    items.into_iter().any(|item| {
-        matches!(
-            item,
-            ResponseItem::Message { role, content, .. }
-                if content.iter().any(|content| {
-                    matches!(
-                        content,
-                        ContentItem::InputText { text }
-                            if section.matches_retained_fragment(role, text)
-                    )
-                })
-        )
-    })
-}
-
-fn has_legacy_fragment<'a>(
-    items: impl IntoIterator<Item = &'a ResponseItem>,
-    section: &dyn ErasedWorldStateSection,
-) -> bool {
-    items.into_iter().any(|item| {
-        matches!(
-            item,
-            ResponseItem::Message { role, content, .. }
-                if content.iter().any(|content| {
-                    matches!(
-                        content,
-                        ContentItem::InputText { text }
-                            if section.matches_legacy_fragment(role, text)
-                    )
-                })
-        )
-    })
 }
 
 fn remove_null_object_fields(value: &mut Value) {

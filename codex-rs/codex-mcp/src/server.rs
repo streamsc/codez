@@ -4,7 +4,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::McpRequestAuthProvider;
+use crate::McpServerKey;
 use crate::auth::McpAuthProvider;
+use crate::auth::McpRequestAuthSession;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::runtime::McpRuntimeContext;
 use codex_config::AppToolApproval;
@@ -39,7 +42,10 @@ pub(crate) enum McpCredentialPolicy {
 /// MCP server after runtime additions have been applied.
 #[derive(Debug, Clone)]
 pub struct EffectiveMcpServer {
+    pub(crate) parent_socket: Option<codex_rmcp_client::ParentSocket>,
     config: McpServerConfig,
+    request_auth_provider: Option<McpRequestAuthSession>,
+    request_hook: Option<crate::McpRequestHookProvider>,
     credential_policy: McpCredentialPolicy,
     agent_plugin: bool,
     requires_read_only_mcp_tools: bool,
@@ -57,7 +63,10 @@ impl EffectiveMcpServer {
     ) -> Self {
         Self {
             config,
+            request_auth_provider: None,
+            request_hook: None,
             credential_policy,
+            parent_socket: None,
             agent_plugin: false,
             requires_read_only_mcp_tools: false,
         }
@@ -65,6 +74,25 @@ impl EffectiveMcpServer {
 
     pub(crate) fn credential_policy(&self) -> McpCredentialPolicy {
         self.credential_policy
+    }
+
+    pub(crate) fn with_request_hook(mut self, hook: Option<crate::McpRequestHookProvider>) -> Self {
+        self.request_hook = hook;
+        self
+    }
+    pub(crate) fn with_request_auth_provider(
+        mut self,
+        request_auth_provider: Option<McpRequestAuthProvider>,
+    ) -> Self {
+        self.request_auth_provider = request_auth_provider.map(McpRequestAuthProvider::bind);
+        self
+    }
+
+    pub(crate) fn request_hook(&self) -> Option<&crate::McpRequestHookProvider> {
+        self.request_hook.as_ref()
+    }
+    pub(crate) fn request_auth_provider(&self) -> Option<&McpRequestAuthSession> {
+        self.request_auth_provider.as_ref()
     }
 
     pub fn with_agent_plugin(mut self, agent_plugin: bool) -> Self {
@@ -112,6 +140,14 @@ impl EffectiveMcpServer {
             .as_ref()
             .and_then(|env| env.get("CODEX_MCP_PROTOCOL_VERSION"));
         mode.stdio_mode(version.map(OsStr::new)).ok()
+    }
+
+    pub(crate) fn with_parent_socket(
+        mut self,
+        socket: Option<codex_rmcp_client::ParentSocket>,
+    ) -> Self {
+        self.parent_socket = socket;
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -168,6 +204,7 @@ pub(crate) struct McpServerConnectionIdentity {
     transport: McpServerTransportConfig,
     environment_id: String,
     host_plugin_root: Option<PathUri>,
+    parent_socket: Option<codex_rmcp_client::ParentSocket>,
     oauth_store: Option<(OAuthCredentialsStoreMode, AuthKeyringBackendKind)>,
     oauth_refresh_mode: Option<McpOAuthRefreshMode>,
     oauth_config: Option<McpServerOAuthConfig>,
@@ -178,6 +215,8 @@ pub(crate) struct McpServerConnectionIdentity {
     referenced_environment_variables: Vec<(String, Option<OsString>)>,
     runtime_auth: Option<CodexAuth>,
     runtime_auth_token: Option<String>,
+    request_auth_provider: Option<McpRequestAuthSession>,
+    request_hook: Option<crate::McpRequestHookProvider>,
     runtime_auth_mode: Option<codex_features::RuntimeAuthMode>,
     codex_apps_cache_identity: Option<(PathBuf, ConnectorRuntimeContextKey)>,
     client_elicitation_capability: ElicitationCapability,
@@ -221,7 +260,7 @@ impl McpServerConnectionIdentity {
                     bearer_token_env_var: None,
                     http_headers,
                     env_http_headers,
-                    http_headers_helper: _,
+                    ..
                 } if !http_headers.as_ref().is_some_and(|headers| {
                     headers.iter().any(|(name, value)| {
                         name.eq_ignore_ascii_case("authorization") && valid_http_header_value(value)
@@ -282,7 +321,12 @@ impl McpServerConnectionIdentity {
             McpCredentialPolicy::HostFallbackAllowed => referenced_environment_variables(config),
             McpCredentialPolicy::ExecutorOnly => Vec::new(),
         };
-        let runtime_auth = runtime_auth_provider.and(auth).cloned();
+        let runtime_auth = if server.request_auth_provider().is_none() {
+            runtime_auth_provider.and(auth).cloned()
+        } else {
+            // The in-process provider owns refresh and is part of the connection identity.
+            None
+        };
         let runtime_auth_token = runtime_auth.as_ref().and_then(|auth| auth.get_token().ok());
         let oauth_store_was_contended = oauth_credentials
             .as_ref()
@@ -296,6 +340,7 @@ impl McpServerConnectionIdentity {
             transport: config.transport.clone(),
             environment_id: config.environment_id.clone(),
             host_plugin_root: host_plugin_root.cloned(),
+            parent_socket: server.parent_socket.clone(),
             oauth_store: stored_oauth_url
                 .is_some()
                 .then_some((store_mode, keyring_backend_kind)),
@@ -308,6 +353,8 @@ impl McpServerConnectionIdentity {
             referenced_environment_variables,
             runtime_auth,
             runtime_auth_token,
+            request_auth_provider: server.request_auth_provider().cloned(),
+            request_hook: server.request_hook().cloned(),
             runtime_auth_mode,
             codex_apps_cache_identity,
             client_elicitation_capability,
@@ -315,6 +362,12 @@ impl McpServerConnectionIdentity {
             agent_plugin: server.is_agent_plugin(),
             requires_read_only_mcp_tools: server.requires_read_only_mcp_tools(),
         }
+    }
+
+    pub(crate) fn needs_request_auth_refresh(&self) -> bool {
+        self.request_auth_provider
+            .as_ref()
+            .is_some_and(McpRequestAuthSession::needs_owner_refresh)
     }
 
     pub(crate) fn has_same_connection_config(&self, other: &Self) -> bool {
@@ -336,6 +389,7 @@ impl McpServerConnectionIdentity {
             && self.transport == other.transport
             && self.environment_id == other.environment_id
             && self.host_plugin_root == other.host_plugin_root
+            && self.parent_socket == other.parent_socket
             && self.oauth_store == other.oauth_store
             && self.oauth_refresh_mode == other.oauth_refresh_mode
             // Callback settings only affect a future login, not the live connection.
@@ -348,12 +402,39 @@ impl McpServerConnectionIdentity {
             && self.referenced_environment_variables == other.referenced_environment_variables
             && same_runtime_auth
             && self.runtime_auth_token == other.runtime_auth_token
+            && self.request_auth_provider == other.request_auth_provider
+ && self.request_hook == other.request_hook
             && self.runtime_auth_mode == other.runtime_auth_mode
             && self.codex_apps_cache_identity == other.codex_apps_cache_identity
             && self.client_elicitation_capability == other.client_elicitation_capability
             && self.client_mcp_extensions == other.client_mcp_extensions
             && self.agent_plugin == other.agent_plugin
             && self.requires_read_only_mcp_tools == other.requires_read_only_mcp_tools
+    }
+
+    /// Credentials can change independently of the registration.
+    pub(crate) fn has_fixed_status_credentials(&self) -> bool {
+        if self.request_hook.is_some()
+            || self.request_auth_provider.is_some()
+            || self.runtime_auth.is_some()
+            || self.oauth_store.is_some()
+            || matches!(self.auth, McpServerAuth::EmaAuth)
+        {
+            return false;
+        }
+        match &self.transport {
+            McpServerTransportConfig::Stdio { env_vars, .. } => env_vars.is_empty(),
+            McpServerTransportConfig::StreamableHttp {
+                bearer_token_env_var,
+                env_http_headers,
+                http_headers_helper,
+                ..
+            } => {
+                bearer_token_env_var.is_none()
+                    && env_http_headers.as_ref().is_none_or(HashMap::is_empty)
+                    && http_headers_helper.is_none()
+            }
+        }
     }
 
     pub(crate) fn oauth_credentials(&self) -> Result<Option<&StoredOAuthTokens>, &String> {
@@ -483,6 +564,7 @@ impl McpServerOrigin {
 /// Semantic metadata that must survive after the server is launched.
 #[derive(Debug, Clone)]
 pub(crate) struct McpServerMetadata {
+    pub(crate) server_key: McpServerKey,
     pub environment_id: String,
     pub pollutes_memory: bool,
     pub origin: Option<McpServerOrigin>,
@@ -499,12 +581,11 @@ impl McpServerMetadata {
             .or(self.default_tools_approval_mode)
             .unwrap_or_default()
     }
-}
 
-impl From<&EffectiveMcpServer> for McpServerMetadata {
-    fn from(server: &EffectiveMcpServer) -> Self {
+    pub(crate) fn new(server_key: McpServerKey, server: &EffectiveMcpServer) -> Self {
         let config = server.config();
         Self {
+            server_key,
             environment_id: config.environment_id.clone(),
             pollutes_memory: true,
             origin: McpServerOrigin::from_transport(&config.transport),

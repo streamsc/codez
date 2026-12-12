@@ -151,9 +151,11 @@ fn turn_event_serializes_expected_shape() {
             explicit_client_interrupt_requested_at_ms: None,
             turn_error: None,
             codex_error_kind: None,
+            codex_error_subreason: None,
             codex_error_http_status_code: None,
             usage_limit_window_minutes: None,
             steer_count: Some(0),
+            used_dictation: None,
             total_tool_call_count: None,
             shell_command_count: None,
             file_change_count: None,
@@ -255,6 +257,7 @@ fn turn_event_serializes_expected_shape() {
                 "explicit_client_interrupt_requested_at_ms": null,
                 "turn_error": null,
                 "codex_error_kind": null,
+                "codex_error_subreason": null,
                 "codex_error_http_status_code": null,
                 "usage_limit_window_minutes": null,
                 "steer_count": 0,
@@ -489,6 +492,7 @@ async fn turn_event_counts_completed_tool_items() {
     let mcp_tool_call_item = |status, duration_ms| ThreadItemPayload::McpToolCall {
         id: "mcp-1".to_string(),
         server: "server".to_string(),
+        environment_id: None,
         tool: "search".to_string(),
         status,
         arguments: json!({}),
@@ -572,6 +576,7 @@ async fn turn_event_counts_completed_tool_items() {
             input_images: Vec::new(),
             imagegen_request_id: Some("req-imagegen-123".to_string()),
             generation_id: Some("gen-image-123".to_string()),
+            image_metadata: Default::default(),
         }),
     ];
 
@@ -790,6 +795,54 @@ async fn turn_does_not_emit_without_required_prerequisites() {
 }
 
 #[tokio::test]
+async fn turn_lifecycle_emits_dictation_from_accepted_inputs() {
+    for (inputs, expected) in [
+        (&[Some(false)][..], Some(false)),
+        (&[Some(false), None][..], None),
+        (&[None, Some(true), Some(false)][..], Some(true)),
+    ] {
+        let mut reducer = AnalyticsReducer::default();
+        let mut out = Vec::new();
+        ingest_turn_prerequisites(
+            &mut reducer,
+            &mut out,
+            /*include_initialize*/ true,
+            /*include_resolved_config*/ true,
+            /*include_started*/ true,
+            /*include_token_usage*/ false,
+        )
+        .await;
+        for &used_dictation in inputs {
+            reducer
+                .ingest(
+                    AnalyticsFact::Custom(CustomAnalyticsFact::AcceptedUserInput {
+                        turn_id: "turn-2".to_string(),
+                        used_dictation,
+                    }),
+                    &mut out,
+                )
+                .await;
+        }
+        reducer
+            .ingest(
+                AnalyticsFact::Notification(Box::new(sample_turn_completed_notification(
+                    "thread-2",
+                    "turn-2",
+                    AppServerTurnStatus::Completed,
+                    /*codex_error_info*/ None,
+                ))),
+                &mut out,
+            )
+            .await;
+        let [event] = out.as_slice() else {
+            panic!("expected one turn event");
+        };
+        let payload = serde_json::to_value(event).expect("serialize turn event");
+        assert_eq!(payload["event_params"]["used_dictation"], json!(expected));
+    }
+}
+
+#[tokio::test]
 async fn turn_lifecycle_emits_failed_turn_event() {
     let mut reducer = AnalyticsReducer::default();
     let mut out = Vec::new();
@@ -843,6 +896,171 @@ async fn turn_lifecycle_emits_failed_turn_event() {
         payload["event_params"]["usage_limit_window_minutes"],
         json!(null)
     );
+}
+
+#[tokio::test]
+async fn turn_event_records_a_subreason_for_the_matching_terminal_failure() {
+    use codex_app_server_protocol::CodexErrorInfo;
+    use codex_protocol::error::CodexErrorDetails;
+    use codex_protocol::error::CodexErrorSubreason;
+    use codex_protocol::error::RetryLimitReachedError;
+    use codex_protocol::error::UnexpectedResponseError;
+
+    let catalog_miss = || {
+        CodexErr::new(CodexErrorDetails::ModelNotFound {
+            message: "Model not found".to_string(),
+            status: None,
+        })
+        .with_subreason(Some(CodexErrorSubreason::ModelNotInAccessibleCatalog))
+    };
+    let unsupported_value = || {
+        CodexErr::InvalidRequest("Unsupported value".to_string())
+            .with_subreason(Some(CodexErrorSubreason::UnsupportedValue))
+    };
+    let route_rate_limit = || {
+        CodexErr::RetryLimit(RetryLimitReachedError {
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            request_id: Some("gateway-request".to_string()),
+        })
+        .with_subreason(Some(CodexErrorSubreason::RouteRateLimitExceeded))
+    };
+    let request_authorization_denial = || {
+        CodexErr::UnexpectedStatus(UnexpectedResponseError {
+            status: http::StatusCode::FORBIDDEN,
+            body: String::new(),
+            url: None,
+            user_message: None,
+            cf_ray: None,
+            request_id: None,
+            identity_authorization_error: None,
+            identity_error_code: None,
+        })
+        .with_subreason(Some(CodexErrorSubreason::RequestAuthorizationDenied))
+    };
+
+    for (error, status, terminal_error, expected) in [
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(403),
+            }),
+            json!("request_authorization_denied"),
+        ),
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(401),
+            }),
+            json!(null),
+        ),
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ModelNotFound),
+            json!("model_not_in_accessible_catalog"),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::Other),
+            json!(null),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::Other),
+            json!("unsupported_value"),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ModelNotFound),
+            json!(null),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(429),
+            }),
+            json!("route_rate_limit_exceeded"),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(500),
+            }),
+            json!(null),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+    ] {
+        let mut reducer = AnalyticsReducer::default();
+        let mut out = Vec::new();
+        ingest_turn_prerequisites(
+            &mut reducer,
+            &mut out,
+            /*include_initialize*/ true,
+            /*include_resolved_config*/ true,
+            /*include_started*/ true,
+            /*include_token_usage*/ false,
+        )
+        .await;
+        reducer
+            .ingest(
+                AnalyticsFact::Custom(CustomAnalyticsFact::TurnCodexError(Box::new(
+                    TurnCodexErrorFact::from_codex_err(
+                        "thread-2".to_string(),
+                        "turn-2".to_string(),
+                        &error,
+                    ),
+                ))),
+                &mut out,
+            )
+            .await;
+        reducer
+            .ingest(
+                AnalyticsFact::Notification(Box::new(sample_turn_completed_notification(
+                    "thread-2",
+                    "turn-2",
+                    status,
+                    terminal_error,
+                ))),
+                &mut out,
+            )
+            .await;
+
+        let [event] = out.as_slice() else {
+            panic!("expected one turn event");
+        };
+        let payload = serde_json::to_value(event).expect("serialize turn event");
+        assert_eq!(payload["event_params"]["codex_error_subreason"], expected);
+    }
 }
 
 #[tokio::test]
@@ -973,6 +1191,7 @@ async fn turn_completed_without_started_notification_emits_null_started_at() {
 
 #[tokio::test]
 async fn critical_path_payload_preserves_capture_status_and_emits_once() {
+    use crate::IncompleteReason;
     use crate::TurnCriticalPath;
     use crate::TurnCriticalPathDurations;
     use crate::TurnProfileFact;
@@ -982,15 +1201,19 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
         AppServerTurnStatus::Completed,
         AppServerTurnStatus::Interrupted,
     ] {
-        for (critical_path, expected) in [
+        for (critical_path, expected, expected_reasons) in [
             (
                 TurnCriticalPath::Disabled,
                 json!([
                     "disabled", null, null, null, null, null, null, null, null, null
                 ]),
+                None,
             ),
             (
-                TurnCriticalPath::Incomplete,
+                TurnCriticalPath::Incomplete(vec![
+                    IncompleteReason::CodeModeUnsupported,
+                    IncompleteReason::UnattributedUserWait,
+                ]),
                 json!([
                     "incomplete",
                     null,
@@ -1003,6 +1226,7 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     null,
                     null
                 ]),
+                Some(json!(["code_mode_unsupported", "unattributed_user_wait"])),
             ),
             (
                 TurnCriticalPath::Complete(TurnCriticalPathDurations {
@@ -1018,6 +1242,7 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     unknown_ms: 4,
                 }),
                 json!(["complete", 1234, 700, 500, 200, 200, 100, 150, 80, 4]),
+                None,
             ),
             (
                 TurnCriticalPath::Complete(TurnCriticalPathDurations {
@@ -1033,6 +1258,7 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     unknown_ms: 0,
                 }),
                 json!(["complete", 1234, 1234, 1234, 0, 0, 0, 0, 0, 0]),
+                None,
             ),
         ] {
             let mut reducer = AnalyticsReducer::default();
@@ -1093,6 +1319,10 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     params["critical_path_unknown_ms"],
                 ]),
                 expected
+            );
+            assert_eq!(
+                params.get("critical_path_incomplete_reasons"),
+                expected_reasons.as_ref()
             );
             assert_eq!(
                 params.get("critical_path_auto_review_overhead_ms"),

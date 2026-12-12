@@ -22,6 +22,8 @@ use oauth2::Scope;
 use oauth2::StandardDeviceAuthorizationResponse;
 use oauth2::TokenUrl;
 use oauth2::basic::BasicClient;
+use oauth2::basic::BasicErrorResponse;
+use oauth2::basic::BasicErrorResponseType;
 use oauth2::basic::BasicTokenResponse;
 use url::Url;
 
@@ -46,6 +48,7 @@ pub(crate) struct DeviceAuthorizationOptions<'a> {
     pub token_url: &'a str,
     pub client_id: &'a str,
     pub scopes: &'a [String],
+    pub resource: Option<&'a str>,
     pub request_timeout: Duration,
 }
 
@@ -55,8 +58,10 @@ pub(crate) enum DeviceAuthorizationError {
     Expired,
     #[error("Device authorization was denied; start sign-in again when ready")]
     Denied,
-    #[error("The gateway returned an invalid device verification URL")]
+    #[error("The authorization server returned an invalid device verification URL")]
     InvalidVerificationUrl,
+    #[error("The authorization server returned an invalid user code")]
+    InvalidUserCode,
     #[error(transparent)]
     Policy(NetworkPolicyDenied),
 }
@@ -92,10 +97,28 @@ impl<'c> AsyncHttpClient<'c> for DeviceHttpClient {
                 .await
                 .map_err(|_| io::Error::other("OAuth HTTP response could not be read"))?;
             let mut response = oauth2::HttpResponse::new(body.to_vec());
+            // oauth2 drops the HTTP status. Only a client rejection can warrant browser fallback.
+            if !matches!(status.as_u16(), 200 | 400 | 401 | 403)
+                && serde_json::from_slice::<BasicErrorResponse>(&body)
+                    .ok()
+                    .is_none_or(|error| {
+                        device_grant_error(error.error()) == io::ErrorKind::Unsupported
+                    })
+            {
+                response.body_mut().clear();
+            }
             *response.status_mut() = status;
             *response.headers_mut() = headers;
             Ok(response)
         })
+    }
+}
+
+fn device_grant_error(error: &BasicErrorResponseType) -> io::ErrorKind {
+    match error {
+        BasicErrorResponseType::UnsupportedGrantType
+        | BasicErrorResponseType::UnauthorizedClient => io::ErrorKind::Unsupported,
+        _ => io::ErrorKind::Other,
     }
 }
 
@@ -134,14 +157,29 @@ pub(crate) async fn authorize_device(
             .map_err(network_policy_denial)
     };
     let device_permit = permit_for(oauth.device_authorization_url().url())?;
-    let request = oauth
+    let mut request = oauth
         .exchange_device_code()
         .add_scopes(options.scopes.iter().cloned().map(Scope::new));
+    if let Some(resource) = options.resource {
+        request = request.add_extra_param("resource", resource);
+    }
     let authorization: StandardDeviceAuthorizationResponse = device_permit
         .run(request.request_async(&http))
         .await
         .map_err(network_policy_denial)?
-        .map_err(|_| io::Error::other("Device authorization request failed"))?;
+        .map_err(|error| match error {
+            RequestTokenError::ServerResponse(response) => {
+                device_grant_error(response.error()).into()
+            }
+            _ => io::Error::other("Device authorization request failed"),
+        })?;
+    let user_code = authorization.user_code().secret();
+    if user_code.contains(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            DeviceAuthorizationError::InvalidUserCode,
+        ));
+    }
     let verification_uri = validate_endpoint_url(
         authorization.verification_uri().url().as_str(),
         "device verification URL",
@@ -155,9 +193,12 @@ pub(crate) async fn authorize_device(
     let token_permit = permit_for(oauth.token_uri().url())?;
     present(&OAuthDeviceCodePrompt {
         verification_uri,
-        user_code: authorization.user_code().secret().clone(),
+        user_code: user_code.clone(),
     });
-    let poll = oauth.exchange_device_access_token(&authorization);
+    let mut poll = oauth.exchange_device_access_token(&authorization);
+    if let Some(resource) = options.resource {
+        poll = poll.add_extra_param("resource", resource);
+    }
     token_permit
         .run(poll.request_async(&http, tokio::time::sleep, /*timeout*/ None))
         .await
@@ -171,6 +212,7 @@ pub(crate) async fn authorize_device(
                 DeviceCodeErrorResponseType::ExpiredToken => {
                     io::Error::new(io::ErrorKind::TimedOut, DeviceAuthorizationError::Expired)
                 }
+                DeviceCodeErrorResponseType::Basic(error) => device_grant_error(error).into(),
                 _ => io::Error::other("Device authorization failed"),
             },
             _ => io::Error::other("Device authorization failed"),

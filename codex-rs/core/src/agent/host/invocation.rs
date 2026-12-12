@@ -3,6 +3,7 @@
 use super::spawn::create_spawn;
 use super::types::HostThreadSpawnReservation;
 use super::types::PreparedChildContext;
+use crate::agent::child_config::inherited_developer_instructions;
 use crate::agent::control::inherited_dynamic_tools;
 use crate::codex_thread::CodexThread;
 use crate::function_tool::FunctionCallError;
@@ -15,7 +16,6 @@ use crate::thread_spawn::ThreadSpawnResult;
 use crate::tools::context::ToolInvocation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::protocol::MultiAgentVersion;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
@@ -110,7 +110,7 @@ impl InvocationReservation {
         turn: &TurnContext,
         call_id: &str,
     ) -> Result<(), FunctionCallError> {
-        if turn.multi_agent_version != MultiAgentVersion::V2
+        if !turn.multi_agent_version.uses_v2_runtime()
             || session
                 .services
                 .thread_extension_data
@@ -228,7 +228,10 @@ pub(crate) async fn prepare(
         let (exec_policy, exec_policy_source_requirements) =
             thread.session.services.exec_policy.snapshot();
         Ok(PreparedChildContext {
+            multi_agent_version: turn.multi_agent_version,
             originator: turn.originator.clone(),
+            base_instructions: thread.session.get_base_instructions().await,
+            developer_instructions: inherited_developer_instructions(turn),
             user_instructions: instructions
                 .and_then(|md| md.user_instructions.as_ref())
                 .map(|entry| entry.text.clone()),

@@ -6,16 +6,18 @@ use super::App;
 use super::ThreadBufferedEvent;
 use super::ThreadEventAttachment;
 use super::agents_overview_view::AgentsOverviewGroup;
+use crate::chatwidget::ChatWidget;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::McpServerElicitationRequest;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadActiveFlag;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStatus;
 use codex_protocol::ThreadId;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use std::collections::HashMap;
@@ -38,7 +40,7 @@ pub(super) struct AgentsOverviewDetails {
     pub(super) latest_prompt: Option<String>,
     pub(super) lines: Vec<Line<'static>>,
     pub(super) usage_lines: Vec<Line<'static>>,
-    pub(super) last_message: Option<(String, AbsolutePathBuf)>,
+    pub(super) last_message: Option<(String, LegacyAppPathString)>,
 }
 
 pub(super) fn preview_text(text: &str) -> String {
@@ -53,7 +55,7 @@ pub(super) fn preview_text(text: &str) -> String {
 pub(super) struct AgentsOverviewActivity {
     pub(super) latest_prompt: Option<String>,
     reasoning: Option<ReasoningPreview>,
-    last_message: Option<String>,
+    pub(super) last_message: Option<String>,
 }
 
 struct ReasoningPreview {
@@ -70,10 +72,10 @@ impl App {
         thread_id: ThreadId,
         notification: &ServerNotification,
     ) {
-        if !self.agents_overview.threads.contains_key(&thread_id) {
+        if !self.threads.overview.threads.contains_key(&thread_id) {
             return;
         }
-        let activity = self.agents_overview.activity.entry(thread_id).or_default();
+        let activity = self.threads.overview.activity.entry(thread_id).or_default();
         let changed = match notification {
             ServerNotification::ReasoningSummaryTextDelta(delta) => {
                 let had_header = activity
@@ -104,6 +106,22 @@ impl App {
                 reasoning.header = crate::chatwidget::extract_first_bold(&reasoning.buffer)
                     .map(|header| preview_text(&header));
                 had_header || reasoning.header.is_some()
+            }
+            ServerNotification::ItemCompleted(ItemCompletedNotification {
+                item:
+                    codex_app_server_protocol::ThreadItem {
+                        payload: ThreadItemPayload::UserMessage { content, .. },
+                        ..
+                    },
+                ..
+            }) if self.threads.overview.threads[&thread_id]
+                .as_ref()
+                .is_some_and(|thread| thread.history_mode == ThreadHistoryMode::Legacy) =>
+            {
+                activity.latest_prompt = Some(preview_markdown(
+                    &ChatWidget::user_message_display_from_inputs(content).message,
+                ));
+                true
             }
             ServerNotification::ItemCompleted(ItemCompletedNotification {
                 item:
@@ -145,11 +163,13 @@ impl App {
             let has_detail = ThreadId::from_string(&thread.id).is_ok_and(|id| match group {
                 AgentsOverviewGroup::NeedsYou => self.agents_overview_request_preview(id).is_some(),
                 AgentsOverviewGroup::Working => {
-                    self.thread_event_channels
+                    self.threads
+                        .thread_event_channels
                         .get(&id)
                         .is_none_or(|channel| channel.attachment() == ThreadEventAttachment::Live)
                         && self
-                            .agents_overview
+                            .threads
+                            .overview
                             .activity
                             .get(&id)
                             .and_then(|activity| activity.reasoning.as_ref())
@@ -171,7 +191,7 @@ impl App {
         let Ok(thread_id) = ThreadId::from_string(&source.id) else {
             return AgentsOverviewDetails::default();
         };
-        let channel = self.thread_event_channels.get(&thread_id);
+        let channel = self.threads.thread_event_channels.get(&thread_id);
         let is_child = source.id != root.id;
         if is_child {
             let name = source
@@ -203,7 +223,7 @@ impl App {
                 ThreadStatus::NotLoaded | ThreadStatus::Idle => {}
             }
         }
-        let activity = self.agents_overview.activity.get(&thread_id).filter(|_| {
+        let activity = self.threads.overview.activity.get(&thread_id).filter(|_| {
             channel.is_none_or(|channel| channel.attachment() == ThreadEventAttachment::Live)
         });
         if matches!(source.status, ThreadStatus::Active { .. })
@@ -218,13 +238,14 @@ impl App {
         }
         let last_message = activity
             .and_then(|activity| activity.last_message.as_ref())
-            .or_else(|| self.agents_overview.last_messages.get(&thread_id))
+            .or_else(|| self.threads.overview.last_messages.get(&thread_id))
             .filter(|message| !message.trim().is_empty())
             .map(|message| (message.clone(), source.cwd.clone()));
         let root_id = ThreadId::from_string(&root.id).ok();
         AgentsOverviewDetails {
             latest_prompt: root_id.and_then(|id| {
-                self.agents_overview
+                self.threads
+                    .overview
                     .activity
                     .get(&id)?
                     .latest_prompt
@@ -232,7 +253,12 @@ impl App {
             }),
             lines,
             usage_lines: root_id
-                .and_then(|id| self.agents_overview.usage.get(&id))
+                .filter(|id| {
+                    self.backend_registry
+                        .owner(*id)
+                        .is_none_or(|owner| self.app_server_backend_id == Some(owner))
+                })
+                .and_then(|id| self.threads.overview.usage.get(&id))
                 .map(|usage| {
                     super::agents_overview_usage::usage_lines(
                         usage,
@@ -245,7 +271,8 @@ impl App {
     }
 
     fn agents_overview_request_preview(&self, thread_id: ThreadId) -> Option<String> {
-        self.agents_overview
+        self.threads
+            .overview
             .dispatched_requests
             .get(&thread_id)
             .and_then(|requests| {
@@ -255,6 +282,7 @@ impl App {
             })
             .or_else(|| {
                 let channel = self
+                    .threads
                     .thread_event_channels
                     .get(&thread_id)
                     .filter(|channel| channel.attachment() == ThreadEventAttachment::Live)?;

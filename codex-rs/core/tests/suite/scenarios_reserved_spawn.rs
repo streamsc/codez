@@ -24,6 +24,8 @@ use codex_http_client::NetworkPolicy;
 use codex_http_client::NetworkPolicyController;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallRequest;
+use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -40,6 +42,7 @@ use wiremock::MockServer;
 async fn host_spawn_fixture(
     server: &MockServer,
     builder: TestCodexBuilder,
+    version: MultiAgentVersion,
     application_network_policy: NetworkPolicy,
     thread_instructions_provider: Option<Arc<dyn ThreadInstructionsProvider>>,
 ) -> Result<(TestCodex, Arc<CodexThread>, Arc<TestAgentControl>)> {
@@ -82,6 +85,7 @@ async fn host_spawn_fixture(
         .build_with_auto_env(server)
         .await?;
     let mut options = test.start_thread_options().await;
+    options.inherited_multi_agent_version = Some(version);
     options
         .thread_extension_init
         .insert(HostToolInvocationLookup);
@@ -93,6 +97,7 @@ async fn host_spawn_fixture(
         name: "host_spawn".into(),
         description: "Ask the host to start a child from this invocation.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     test.codex.shutdown_and_wait().await?;
@@ -160,14 +165,133 @@ fn create_request(name: &str, fork_history: bool) -> ThreadCreateRequest {
         fork_mode: fork_history.then_some(SpawnAgentForkMode::FullHistory),
         agent_type: None,
         model: None,
+        service_tier: None,
         reasoning_effort: None,
     }
 }
 
-#[test_case::test_case(false; "fresh")]
-#[test_case::test_case(true; "forked")]
+#[test_case::test_case(MultiAgentVersion::V2, Some("Keep the custom base instructions."), None; "custom")]
+#[test_case::test_case(MultiAgentVersion::V2, Some("Keep the custom base instructions."), Some("Report worker findings concisely."); "subagent override")]
+#[test_case::test_case(MultiAgentVersion::V2, None, None; "model owned")]
+#[test_case::test_case(MultiAgentVersion::V3, None, None; "v3 model owned")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_child_instructions_preserve_native_inheritance(
+    version: MultiAgentVersion,
+    custom_base: Option<&'static str>,
+    subagent_developer: Option<&'static str>,
+) -> Result<()> {
+    const PARENT_DEVELOPER: &str = "Explain the reasoning behind your findings.";
+    const CHILD_MODEL: &str = "gpt-5.6-terra";
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let (test, parent, _) = host_spawn_fixture(
+        &server,
+        test_codex().with_config(move |config| {
+            config.workspace_roots = vec![config.cwd.clone()];
+            config.base_instructions = custom_base.map(str::to_owned);
+            config.developer_instructions = Some(PARENT_DEVELOPER.into());
+            config.multi_agent_v2.subagent_developer_instructions =
+                subagent_developer.map(str::to_owned);
+            config.multi_agent_v2.root_agent_usage_hint_text = Some(String::new());
+            config
+                .features
+                .enable(Feature::IncrementalTools)
+                .expect("test config should allow incremental tools");
+        }),
+        version,
+        NetworkPolicy::unmanaged(),
+        /*thread_instructions_provider*/ None,
+    )
+    .await?;
+    let invocation = host_spawn_invocation(
+        &server,
+        &parent,
+        "prepare-worker",
+        TurnInputRequest::user_input(vec![text("Prepare a worker with my instructions.")]),
+    )
+    .await?;
+    let context = parent.tool_invocation(&invocation.turn_id, &invocation.call_id)?;
+    let prepared = parent.prepare_child(&context).await?;
+    let catalog = bundled_models_response()?;
+    let parent_model = catalog
+        .models
+        .iter()
+        .find(|model| model.slug == "gpt-6-astra")
+        .context("parent model")?;
+    assert_eq!(
+        prepared.base_instructions,
+        BaseInstructions {
+            text: custom_base
+                .map(str::to_owned)
+                .unwrap_or_else(|| codex_prompts::render_model_instructions(parent_model)),
+            provenance: Some(match custom_base {
+                Some(_) => BaseInstructionsProvenance::Custom,
+                None => BaseInstructionsProvenance::Model {
+                    model: parent_model.slug.clone(),
+                },
+            }),
+        }
+    );
+
+    // A portable host forwards prepared instructions into its destination config, then applies
+    // the requested child model. Model-owned instructions must still resolve for that model.
+    let mut options = test.start_thread_options().await;
+    options.inherited_multi_agent_version = Some(prepared.multi_agent_version);
+    options.config.base_instructions = Some(prepared.base_instructions.text);
+    options.config.base_instructions_provenance = prepared.base_instructions.provenance;
+    options.config.developer_instructions = prepared.developer_instructions;
+    options.config.model = Some(CHILD_MODEL.into());
+    options.environments = Some(prepared.environments);
+    let child = test.thread_manager.start_thread(options).await?.thread;
+    finish_spawn_tool(&server, &parent, &invocation).await?;
+    let mock = responses::mount_sse_once(&server, sse(vec![ev_completed("worker-done")])).await;
+    child
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
+            "Report your findings.",
+        )]))
+        .await?;
+    wait_for_successful_turn(&child).await;
+    assert_eq!(child.multi_agent_version(), Some(version));
+    let request = mock.single_request();
+    let child_model = catalog
+        .models
+        .iter()
+        .find(|model| model.slug == CHILD_MODEL)
+        .context("child model")?;
+    let expected_base = custom_base
+        .map(str::to_owned)
+        .unwrap_or_else(|| codex_prompts::render_model_instructions(child_model));
+    assert!(request.body_contains_text(&expected_base));
+    assert!(request.body_contains_text(subagent_developer.unwrap_or(PARENT_DEVELOPER)));
+    assert_eq!(
+        request.body_contains_text(PARENT_DEVELOPER),
+        subagent_developer.is_none()
+    );
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 3);
+    // One complete history shows both inherited fields; the assertions above cover every case.
+    if custom_base.is_some() && subagent_developer.is_some() {
+        insta::assert_snapshot!(
+            "prepared_child_instructions_subagent_override",
+            context_snapshot::format_request_history_snapshot(
+                "Host preparation preserves custom base instructions and applies the native subagent developer override when starting a child with a different model.",
+                &requests,
+                &ContextSnapshotOptions::default().include_request_settings(),
+            )
+        );
+    }
+    child.shutdown_and_wait().await?;
+    parent.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case::test_case(MultiAgentVersion::V2, false; "fresh")]
+#[test_case::test_case(MultiAgentVersion::V2, true; "forked")]
+#[test_case::test_case(MultiAgentVersion::V3, false; "v3 fresh")]
+#[test_case::test_case(MultiAgentVersion::V3, true; "v3 forked")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_manager_creation_preserves_live_bindings_and_attachments(
+    version: MultiAgentVersion,
     fork_history: bool,
 ) -> Result<()> {
     const PR: &str = "openai/codex#123";
@@ -197,6 +321,7 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
                     .enable(Feature::FastMode)
                     .expect("test config should allow fast mode");
             }),
+        version,
         network_policy.clone(),
         Some(provider.clone()),
     )
@@ -275,6 +400,7 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         captured.disabled_plugin_ids
     );
     let worker = test.thread_manager.get_thread(child_id).await?;
+    assert_eq!(worker.multi_agent_version(), Some(version));
     // A handle cannot be used through a different source runtime.
     assert!(matches!(
         worker.prepare_child(&context).await,
@@ -311,7 +437,7 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         accounting.reports.lock().expect("usage reports").as_slice(),
         [report] if report.thread_id == child_id
             && report.turn_id == turn_id
-            && report.usage.total_tokens == 42
+            && report.usage.as_ref().is_some_and(|usage| usage.total_tokens == 42)
     ));
     let child_request = child_request.single_request();
     assert_eq!(child_request.body_json()["service_tier"], "flex");
@@ -374,6 +500,7 @@ async fn cancelled_creation_cleans_registered_child() -> Result<()> {
     let (test, parent, controller) = host_spawn_fixture(
         &server,
         test_codex().with_extensions(Arc::new(extensions.build())),
+        MultiAgentVersion::V2,
         NetworkPolicy::unmanaged(),
         /*thread_instructions_provider*/ None,
     )

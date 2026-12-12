@@ -114,7 +114,7 @@ pub struct RequestBudget {
 }
 
 /// Section policies named for the source section that owns the evidence.
-/// The transcript has separate message and tool groups despite sharing one section.
+/// Transcript evidence uses separate allocation groups within one collection section.
 /// Entry caps apply to section text; minimum allocations include Required usage.
 #[derive(
     Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -123,6 +123,8 @@ pub struct RequestBudget {
 pub enum ElasticSection {
     TranscriptMessages,
     TranscriptTools,
+    TranscriptSelectedExecResults,
+    TranscriptAudio,
     #[serde(alias = "root_messages")]
     RootConversationMessages,
     #[serde(alias = "retained_instructions")]
@@ -150,6 +152,8 @@ impl ElasticSection {
     const ALL: &[Self] = &[
         Self::TranscriptMessages,
         Self::TranscriptTools,
+        Self::TranscriptSelectedExecResults,
+        Self::TranscriptAudio,
         Self::RootConversationMessages,
         Self::RetainedUserInstructions,
         Self::TrustedUserAnswers,
@@ -165,17 +169,54 @@ impl ElasticSection {
 }
 
 /// Per-group elastic limits, validated when decoded; not an activation switch.
-/// Entry caps apply to required and optional supporting text; exact actions stay whole.
+/// Entry caps apply to supporting text and synchronous MCP planned-action JSON.
 /// Omitted groups use the synchronous entry caps,
-/// reserving one capped entry as their minimum.
+/// reserving one capped entry as their minimum. Selected exec results and audio use their
+/// dedicated groups only when configured.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElasticBudgetConfig {
+    /// Exact nested Code Mode names selected by the host for the exec result reservation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_exec_tool_names: Vec<String>,
     #[serde(default)]
     pub sections: std::collections::BTreeMap<ElasticSection, ElasticSectionLimits>,
 }
 
 impl ElasticBudgetConfig {
+    /// Built-in policy for synchronous reviews without a host override.
+    pub fn synchronous() -> Result<Self, ElasticSectionLimitsError> {
+        use ElasticSection as Section;
+
+        let mut policy = Self::default();
+        for (section, total, entry) in [
+            (Section::TranscriptMessages, 20_000, 5_000),
+            (Section::TranscriptTools, 10_000, 1_000),
+            (Section::RootConversationMessages, 16_000, 1_000),
+            (Section::NodeReplEvidence, 12_000, 6_000),
+        ] {
+            let limits =
+                ElasticSectionLimits::new(total, entry)?.with_max_total_section_tokens(total)?;
+            policy.sections.insert(section, limits);
+        }
+        for (section, minimum, entry) in [
+            (Section::RetainedUserInstructions, 16_000, 900),
+            (Section::TrustedUserAnswers, 8_000, 8_000),
+            (Section::SenderUserMessages, 8_000, 8_000),
+            (Section::PlannedAction, 4_000, 4_000),
+            (Section::PreviousReviews, 8_000, 8_000),
+            (Section::TrustedTools, 2_000, 2_000),
+            (Section::TrustedSkills, 2_000, 2_000),
+            (Section::TranscriptImages, 20_000, 9_000),
+            (Section::PermissionContext, 2_000, 2_000),
+        ] {
+            policy
+                .sections
+                .insert(section, ElasticSectionLimits::new(minimum, entry)?);
+        }
+        Ok(policy)
+    }
+
     /// Includes fallback policies for sections omitted from the configured map.
     pub fn total_minimum_tokens(&self) -> u128 {
         ElasticSection::ALL
@@ -185,24 +226,26 @@ impl ElasticBudgetConfig {
             .sum()
     }
 
-    /// Section reservations use exactly the nominal Guardian input budget.
+    /// The sum of section reservations cannot exceed the nominal Guardian input budget.
     pub fn validate(&self) -> Result<(), crate::SectionError> {
         let total = self.total_minimum_tokens();
-        if total != DEFAULT_MAX_INPUT_TOKENS as u128 {
-            return Err(crate::SectionError::SectionMinimumTotalMismatch { total });
+        if total > DEFAULT_MAX_INPUT_TOKENS as u128 {
+            return Err(crate::SectionError::SectionMinimumTotalExceeded { total });
         }
         Ok(())
     }
 
-    pub(crate) fn section_limits(&self, section: ElasticSection) -> ElasticSectionLimits {
+    /// Returns the configured limits or the default for an omitted section.
+    pub fn section_limits(&self, section: ElasticSection) -> ElasticSectionLimits {
         self.sections.get(&section).copied().unwrap_or_else(|| {
             let entries = crate::ContextProfile::synchronous().transcript.entry_limits;
-            let tokens = if section == ElasticSection::TranscriptMessages {
-                entries.message_tokens
-            } else if section == ElasticSection::TranscriptTools {
-                entries.tool_tokens
-            } else {
-                crate::preparation::MAX_INSTRUCTION_TOKENS
+            let tokens = match section {
+                ElasticSection::TranscriptMessages => entries.message_tokens,
+                ElasticSection::TranscriptTools => entries.tool_tokens,
+                ElasticSection::TranscriptSelectedExecResults | ElasticSection::TranscriptAudio => {
+                    0
+                }
+                _ => crate::preparation::MAX_INSTRUCTION_TOKENS,
             };
             ElasticSectionLimits {
                 min_total_section_tokens: tokens,
@@ -218,15 +261,15 @@ impl ElasticBudgetConfig {
 /// capacity is shared between sections up to each maximum, with both priorities eligible.
 /// Preparation must cap text entries once, including framing and omission markers,
 /// before measuring demand. Entries that fit keep their original representation.
-/// Entry caps cannot exceed the existing text-part delivery allowance.
+/// A logical entry can span multiple bounded text parts at delivery.
 /// Exact actions use protected global space. Opaque native payloads and images stay
 /// whole and use section/global space rather than the text entry cap.
-/// Effective section minimums stay fixed and must sum to DEFAULT_MAX_INPUT_TOKENS.
+/// Section minimums stay fixed and sum to at most DEFAULT_MAX_INPUT_TOKENS.
 /// Admission fails if their demand-capped reservations cannot fit after crediting
 /// complete selected duplicates. Only the headroom between each minimum and
 /// maximum is scaled to the remaining budget.
 /// Actual request admission still accounts for history, framing and exact actions.
-/// These settings do not change storage bounds or activate elastic allocation.
+/// The shared recorder also uses the retained-instructions entry limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ElasticSectionLimits {
     min_total_section_tokens: usize,
@@ -236,7 +279,7 @@ pub struct ElasticSectionLimits {
 }
 
 impl ElasticSectionLimits {
-    /// Reject empty quotas, oversized entries and minimums that cannot hold one capped entry.
+    /// A section must reserve room for at least one capped entry, which can span text parts.
     pub fn new(
         min_total_section_tokens: usize,
         max_section_entry_tokens: usize,
@@ -246,9 +289,6 @@ impl ElasticSectionLimits {
         }
         if max_section_entry_tokens > min_total_section_tokens {
             return Err(ElasticSectionLimitsError::EntryExceedsMinimum);
-        }
-        if max_section_entry_tokens > crate::composition::MAX_TEXT_PART_ESTIMATED_TOKENS {
-            return Err(ElasticSectionLimitsError::EntryExceedsDeliveryLimit);
         }
         Ok(Self {
             min_total_section_tokens,
@@ -316,7 +356,6 @@ impl<'de> serde::Deserialize<'de> for ElasticSectionLimits {
 pub enum ElasticSectionLimitsError {
     ZeroTokens,
     EntryExceedsMinimum,
-    EntryExceedsDeliveryLimit,
     MaximumBelowMinimum,
 }
 
@@ -330,11 +369,6 @@ impl std::fmt::Display for ElasticSectionLimitsError {
                 .write_str("min_total_section_tokens must be at least max_section_entry_tokens"),
             Self::MaximumBelowMinimum => formatter
                 .write_str("max_total_section_tokens must be at least min_total_section_tokens"),
-            Self::EntryExceedsDeliveryLimit => write!(
-                formatter,
-                "max_section_entry_tokens must not exceed {}",
-                crate::composition::MAX_TEXT_PART_ESTIMATED_TOKENS
-            ),
         }
     }
 }
@@ -495,6 +529,13 @@ fn compaction_ciphertext(item: &ResponseItem) -> Option<&str> {
     }
 }
 
+/// Encoded bytes available to an Elastic sender snapshot after message and text framing.
+pub fn elastic_sender_text_entry_bytes(tokens: usize) -> usize {
+    TruncationPolicy::Tokens(tokens.saturating_sub(content_framing_tokens(/*item_count*/ 1)))
+        .byte_budget()
+        .saturating_sub(input_text_framing_bytes())
+}
+
 pub(super) fn section_content_tokens(item: &SectionContent) -> usize {
     match item {
         SectionContent::Transcript(record) => record.rendered().tokens,
@@ -508,17 +549,22 @@ pub(super) fn content_tokens(item: &ContentItem) -> usize {
         let extra_parts = crate::composition::bounded_text_parts(text)
             .count()
             .saturating_sub(1);
-        let framing = ByteCount::measure(|counter| {
-            serde_json::to_writer(
-                counter,
-                &ContentItem::InputText {
-                    text: String::new(),
-                },
-            )
-        });
-        bytes = bytes.saturating_add(extra_parts.saturating_mul(framing.saturating_add(1)));
+        bytes = bytes.saturating_add(
+            extra_parts.saturating_mul(input_text_framing_bytes().saturating_add(1)),
+        );
     }
     adjusted_tokens(bytes, std::slice::from_ref(item))
+}
+
+fn input_text_framing_bytes() -> usize {
+    ByteCount::measure(|counter| {
+        serde_json::to_writer(
+            counter,
+            &ContentItem::InputText {
+                text: String::new(),
+            },
+        )
+    })
 }
 
 pub(super) fn section_tokens(section: &SectionOutput) -> usize {
@@ -567,7 +613,7 @@ impl ByteCount {
         Self::measure(|counter| serde_json::to_writer(counter, item))
     }
 
-    fn measure(serialize: impl FnOnce(&mut Self) -> serde_json::Result<()>) -> usize {
+    pub(super) fn measure(serialize: impl FnOnce(&mut Self) -> serde_json::Result<()>) -> usize {
         let mut count = Self::default();
         if serialize(&mut count).is_err() {
             return usize::MAX;

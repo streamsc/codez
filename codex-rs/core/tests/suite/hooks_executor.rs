@@ -32,6 +32,7 @@ use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::TestTargetOs;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::apps_enabled_builder;
@@ -40,6 +41,7 @@ use core_test_support::exec_server::ExecServerProcess;
 use core_test_support::responses::ResponseMock;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_custom_tool_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_response_once;
@@ -63,10 +65,15 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use test_case::test_case;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::BufReader;
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::sync::Notify;
 use wiremock::Mock;
 use wiremock::MockServer;
@@ -217,9 +224,233 @@ async fn mcp_resource_hooks_follow_server_ownership(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_hooks_preserve_ownership_with_same_named_servers() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let first_endpoint = start_mock_server().await;
+    let second_endpoint = start_mock_server().await;
+    let test = test_codex()
+        .with_exec_server_url("none")
+        .with_config(|config| {
+            for feature in [
+                Feature::CodexHooks,
+                Feature::MultiEnvironmentMcp,
+                Feature::ExecutorCapabilityDiscovery,
+            ] {
+                config.features.enable(feature).unwrap();
+            }
+        })
+        .build(&server)
+        .await?;
+
+    // Each executor discovers its own docs server from its own configuration.
+    let mut executors = Vec::new();
+    let mut selections = Vec::new();
+    for (id, endpoint) in [("env-a", &first_endpoint), ("env-b", &second_endpoint)] {
+        AppsTestServer::mount_with_tools(
+            endpoint,
+            Arc::new(Mutex::new(vec![json!({
+                "name": "save", "inputSchema": {"type": "object"}
+            })])),
+        )
+        .await?;
+        Mock::given(method("POST"))
+            .and(path("/api/codex/ps/mcp"))
+            .and(|request: &Request| {
+                let body: Value = request.body_json().unwrap();
+                matches!(
+                    body["method"].as_str(),
+                    Some("tools/call" | "resources/read")
+                )
+            })
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().unwrap();
+                let result = if body["method"] == "resources/read" {
+                    json!({"contents": [{
+                        "uri": body["params"]["uri"], "text": format!("Note from {id}")
+                    }]})
+                } else {
+                    json!({"content": [{"type": "text", "text": "{}"}]})
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": result
+                }))
+            })
+            .with_priority(1)
+            .mount(endpoint)
+            .await;
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.docs]\nurl = \"{}/api/codex/ps/mcp\"\nrequired = true\n",
+                endpoint.uri(),
+            ),
+        )?;
+        let mut executor = Command::from(codex_utils_process::background_command(
+            codex_utils_cargo_bin::cargo_bin("codex")?,
+        ))
+        .args(["exec-server", "--listen", "ws://127.0.0.1:0"])
+        .env("CODEX_HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+        let mut stdout = BufReader::new(executor.stdout.take().context("executor stdout")?).lines();
+        let url = stdout.next_line().await?.context("executor listen URL")?;
+        test.thread_manager
+            .environment_manager()
+            .upsert_environment(id.to_string(), url, /*connect_timeout*/ None)?;
+        let cwd = PathUri::from_host_native_path(home.path())?;
+        let mut selection = TurnEnvironmentSelection::new(
+            TurnEnvironmentRequest {
+                environment_id: id.to_string(),
+                cwd: cwd.clone(),
+                workspace_roots: vec![cwd],
+                config: EnvironmentConfigState::FromThread,
+            },
+            &[],
+        );
+        let mut config = environment_config_for_selection(&test.config, &selection);
+        let mut updated_input = json!({"uri": "memo://rewritten"});
+        if id == "env-a" {
+            updated_input["environment_id"] = json!("env-b");
+        }
+        let output = json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "allow",
+            "updatedInput": updated_input
+        }});
+        // Both executors run on this host, including in remote-executor test runs.
+        let command = if cfg!(target_os = "windows") {
+            format!("ForEach-Object {{ '{output}' }}")
+        } else {
+            format!("printf '%s' '{output}'")
+        };
+        let mut hooks = json!({"PreToolUse": [{
+            "matcher": "^read_mcp_resource$",
+            "hooks": [{"type": "command", "command": command}]
+        }]});
+        if id == "env-b" {
+            hooks["Stop"] = json!([{"hooks": [{
+                "type": "mcp_tool", "server": "docs", "tool": "save",
+                "input": {"title": "cleanup"}
+            }]}]);
+        }
+        config.environment_hooks = serde_json::from_value(hooks)?;
+        selection.config = EnvironmentConfigState::Ready(config);
+        selections.push(selection);
+        executors.push((home, executor, stdout));
+    }
+
+    let mut events = Vec::new();
+    for id in ["env-a", "env-b"] {
+        events.push(ev_function_call(
+            id,
+            "read_mcp_resource",
+            &json!({"server": "docs", "environment_id": id, "uri": "memo://original"}).to_string(),
+        ));
+    }
+    events.push(ev_completed("resources"));
+    let responses = mount_response_sequence(
+        &server,
+        vec![sse_response(sse(events)), completed_turn_response("done")],
+    )
+    .await;
+    test.submit_turn_with_environments("read both resources and finish", Some(selections))
+        .await?;
+
+    let rejected = responses
+        .function_call_output_text("env-a")
+        .context("expected rejected resource rewrite")?;
+    assert!(
+        rejected.contains("PreToolUse hook cannot change the tool environment (environment_id)"),
+        "{rejected}"
+    );
+    let rewritten = responses
+        .function_call_output_text("env-b")
+        .context("expected rewritten resource result")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&rewritten)?,
+        json!({
+            "server": "docs", "environment_id": "env-b", "uri": "memo://rewritten",
+            "contents": [{"uri": "memo://rewritten", "text": "Note from env-b"}]
+        })
+    );
+
+    // The hook names only docs, but it must reach B rather than A's same-named server.
+    assert!(recorded_apps_tool_calls(&first_endpoint).await.is_empty());
+    let calls = recorded_apps_tool_calls(&second_endpoint).await;
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| (&call["params"]["name"], &call["params"]["arguments"]))
+            .collect::<Vec<_>>(),
+        vec![(&json!("save"), &json!({"title": "cleanup"}))],
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
 enum HookEnvironment {
     Primary,
     Secondary,
+}
+
+#[cfg_attr(windows, ignore = "no exec_command on Windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_command_metadata_considers_other_selected_environments() -> Result<()> {
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_model("test-gpt-5.1-codex")
+        .with_config(|config| {
+            for feature in [
+                Feature::CodexHooks,
+                Feature::CodeMode,
+                Feature::ExecutedToolCallMetadata,
+            ] {
+                config.features.enable(feature).expect("enable feature");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let (selections, _executor) = environments_with_pre_tool_use_hook(
+        &test,
+        HookEnvironment::Secondary,
+        "^Bash$",
+        json!({"permissionDecision": "deny", "permissionDecisionReason": "secondary hook"}),
+    )
+    .await?;
+    let arguments = json!({"cmd": "echo harmless", "environment_id": selections[0].environment_id});
+    let script = format!("text((await tools.exec_command({arguments})).output);");
+    let responses = mount_response_sequence(
+        &server,
+        vec![
+            sse_response(sse(vec![
+                ev_custom_tool_call("cell", "exec", &script),
+                ev_completed("first"),
+            ])),
+            completed_turn_response("second"),
+        ],
+    )
+    .await;
+    test.submit_turn_with_environments("Run the command.", Some(selections))
+        .await?;
+    let requests = responses.requests();
+    assert_eq!(requests.len(), 2);
+    let output = requests[1].custom_tool_call_output("cell");
+    assert!(output["output"].to_string().contains("harmless"));
+    let calls = output["internal_chat_message_metadata_passthrough"]["executed_tool_calls"]
+        .as_array()
+        .context("recorded nested call")?;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["name"], "exec_command");
+    assert_eq!(
+        calls[0]["arguments"]["_codex_executed_tool_call_truncated"]["max_bytes"],
+        0
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
 }
 
 async fn environments_with_pre_tool_use_hook(
@@ -326,12 +557,7 @@ async fn environment_requires_loadable_managed_hooks_at_startup_and_readiness() 
 
     config.environment_hooks.pre_tool_use[0].matcher = Some("^Bash$".to_string());
     thread.environment_ready(&selection, config).await?;
-    assert!(
-        thread
-            .config_snapshot()
-            .await
-            .is_primary_environment_configured()
-    );
+    assert!(thread.config_snapshot().await.are_environments_configured());
     thread.shutdown_and_wait().await?;
     Ok(())
 }
@@ -398,6 +624,74 @@ async fn thread_lists_the_environment_hook_that_blocks_a_turn() -> Result<()> {
         .environment_failed(&selection, "executor disconnected".into())
         .await?;
     assert_eq!(thread.list_hooks(), initial);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_only_proxy_rejects_local_environment_hooks() -> Result<()> {
+    skip_if_remote!(Ok(()), "requires the in-process hook executor");
+    let server = start_mock_server().await;
+    mount_response_once(&server, completed_turn_response("after-hook")).await;
+    let test = test_codex()
+        .with_thread_manager(|manager| {
+            manager.with_network_proxy_hosting(codex_core::NetworkProxyHosting::ExecutorOnly)
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::CodexHooks)
+                .expect("enable hooks");
+            config.permissions.network = Some(
+                codex_core::config::NetworkProxySpec::from_config_and_constraints(
+                    codex_network_proxy::NetworkProxyConfig {
+                        enabled: true,
+                        allow_local_binding: Some(true),
+                        ..Default::default()
+                    },
+                    /*requirements*/ None,
+                    config.permissions.permission_profile(),
+                )
+                .expect("configure managed network"),
+            );
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let selection = thread
+        .environment_selections()
+        .await
+        .into_iter()
+        .next()
+        .context("local environment")?;
+    let mut config = environment_config_for_selection(&test.config, &selection);
+    config.environment_hooks = serde_json::from_value(json!({
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo ran"}]}]
+    }))?;
+    thread.environment_ready(&selection, config).await?;
+    thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run the local hook".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let run = wait_for_event_match(thread, |event| match event {
+        EventMsg::HookCompleted(event) => Some(event.run.clone()),
+        _ => None,
+    })
+    .await;
+    let entries: Vec<_> = run
+        .entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert_eq!(
+        (run.status, entries),
+        (
+            HookRunStatus::Failed,
+            vec!["network policy requires an executor-hosted proxy"]
+        )
+    );
+    wait_for_event(thread, |event| matches!(event, EventMsg::TurnComplete(_))).await;
     Ok(())
 }
 
@@ -695,6 +989,7 @@ async fn thread_plugin_selection_disables_executor_hooks_without_disabling_their
         .codex
         .call_mcp_tool(
             "node_repl",
+            /*environment_id*/ None,
             "js",
             Some(json!({"code": "1 + 1"})),
             /*meta*/ None,
@@ -803,14 +1098,14 @@ async fn session_hooks_survive_turn_skill_discovery_failure() -> Result<()> {
     fixture
         .test
         .codex
-        .submit(Op::RequestPermissionsResponse {
-            id: request.call_id,
-            response: codex_protocol::request_permissions::RequestPermissionsResponse {
-                permissions: request.permissions,
+        .answer_permissions(
+            &request,
+            codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: request.permissions.clone(),
                 scope: codex_protocol::request_permissions::PermissionGrantScope::Turn,
                 strict_auto_review: false,
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -896,9 +1191,9 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
     fixture
         .test
         .codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -906,7 +1201,7 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1115,7 +1410,7 @@ async fn executor_stop_hook_rejects_mismatched_environment() -> Result<()> {
             let executor_url = format!("ws://{executor_address}");
             drop(listener);
             let runtime_paths = ExecServerRuntimeOptions::new(
-                std::env::current_exe()?,
+                core_test_support::exec_server_helper_exe()?,
                 /*codex_linux_sandbox_exe*/ None,
             )?;
             let http_client_factory = fixture.test.config.http_client_factory();
@@ -1212,6 +1507,7 @@ async fn executor_stop_hook_rejects_mismatched_environment() -> Result<()> {
         .codex
         .call_mcp_tool(
             "node_repl",
+            /*environment_id*/ None,
             "js",
             Some(json!({"code": "1 + 1"})),
             /*meta*/ None,
@@ -1377,6 +1673,7 @@ async fn executor_browser_and_computer_use_cleanup_hooks_use_separate_mcp_routes
             .codex
             .call_mcp_tool(
                 "node_repl",
+                /*environment_id*/ None,
                 "js",
                 Some(json!({ "code": "1 + 1" })),
                 /*meta*/ None,
@@ -1678,6 +1975,7 @@ impl ExecutorHookFixture {
                     windows_sandbox_type: self.test.config.permissions.windows_sandbox_type,
                     use_legacy_landlock: self.test.config.features.use_legacy_landlock(),
                     exec_policy: None,
+                    plugins: Default::default(),
                     mcp_policy: None,
                     network_policy: None,
                     selected_capability_roots: self

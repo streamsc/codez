@@ -18,6 +18,7 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode as MemoryMode;
 use codex_protocol::protocol::ThreadSource;
@@ -69,6 +70,17 @@ pub struct ThreadPersistenceMetadata {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtraConfig {}
 
+/// Controls whether history inherited from a fork's source thread is returned by `list_turns`
+/// and `list_items`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InheritedHistoryVisibility {
+    /// Include inherited history in `list_turns` and `list_items`.
+    #[default]
+    Full,
+    /// Omit inherited history from `list_turns` and `list_items`.
+    ModelContextOnly,
+}
+
 /// Parameters required to create a persisted thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateThreadParams {
@@ -110,6 +122,12 @@ pub struct CreateThreadParams {
     pub history_mode: ThreadHistoryMode,
     /// Exclusive prefix of another paginated rollout inherited by this thread.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_inherited_turn_id: Option<String>,
+    /// Visibility of the history inherited through `history_base`.
+    #[serde(default)]
+    pub inherited_history_visibility: InheritedHistoryVisibility,
     /// First rollout ordinal that belongs to this subagent's projected history.
     pub subagent_history_start_ordinal: Option<u64>,
     /// Initial context-window identity captured when the thread was created.
@@ -242,6 +260,8 @@ pub struct PreparedFork {
     pub source_thread_id: ThreadId,
     /// Frozen physical rollout prefix inherited by the child.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    pub last_inherited_turn_id: Option<String>,
     /// Bounded model context selected by the requested fork boundary.
     pub model_context: Arc<Vec<RolloutItem>>,
     /// Opening preview from the frozen transcript when compaction omitted it from model context.
@@ -265,6 +285,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: Some(Box::new(source_reservation)),
@@ -281,6 +302,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: None,
@@ -360,6 +382,8 @@ impl ThreadRelationFilter {
 /// Parameters for listing threads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListThreadsParams {
+    /// Restrict the list to these IDs. An empty list matches nothing.
+    pub included_thread_ids: Option<Vec<ThreadId>>,
     /// Maximum number of threads to return.
     pub page_size: usize,
     /// Opaque cursor returned by a previous list call.
@@ -392,6 +416,49 @@ pub struct ListThreadsParams {
     pub use_state_db_only: bool,
 }
 
+/// Source categories accepted by thread content search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadSearchSourceKind {
+    Cli,
+    VsCode,
+    Exec,
+    AppServer,
+    SubAgent,
+    SubAgentReview,
+    SubAgentCompact,
+    SubAgentThreadSpawn,
+    SubAgentOther,
+    Unknown,
+}
+
+impl ThreadSearchSourceKind {
+    /// Determine whether a stored session source belongs to this category.
+    pub fn matches(self, source: &SessionSource) -> bool {
+        match self {
+            Self::Cli => matches!(source, SessionSource::Cli),
+            Self::VsCode => matches!(source, SessionSource::VSCode),
+            Self::Exec => matches!(source, SessionSource::Exec),
+            Self::AppServer => matches!(source, SessionSource::Mcp),
+            Self::SubAgent => matches!(source, SessionSource::SubAgent(_)),
+            Self::SubAgentReview => {
+                matches!(source, SessionSource::SubAgent(SubAgentSource::Review))
+            }
+            Self::SubAgentCompact => {
+                matches!(source, SessionSource::SubAgent(SubAgentSource::Compact))
+            }
+            Self::SubAgentThreadSpawn => matches!(
+                source,
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+            ),
+            Self::SubAgentOther => {
+                matches!(source, SessionSource::SubAgent(SubAgentSource::Other(_)))
+            }
+            Self::Unknown => matches!(source, SessionSource::Unknown),
+        }
+    }
+}
+
 /// Parameters for searching thread content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchThreadsParams {
@@ -410,6 +477,9 @@ pub struct SearchThreadsParams {
     pub sort_direction: SortDirection,
     /// Allowed session sources. Empty means implementation default.
     pub allowed_sources: Vec<SessionSource>,
+    /// Exact source categories to apply before pagination. None accepts any allowed source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kinds: Option<Vec<ThreadSearchSourceKind>>,
     /// Whether archived threads should be searched instead of active threads.
     pub archived: bool,
     /// Visible thread content to search for.
@@ -495,8 +565,16 @@ pub struct ListTurnsParams {
 /// Store-owned turn representation used by turn pagination APIs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredTurn {
+    /// Verified projection position captured alongside the returned summary.
+    #[serde(skip)]
+    pub metadata_position: Option<i64>,
+    /// Inclusive turn cursor for listing metadata across turns.
+    #[serde(skip)]
+    pub cursor: Option<String>,
     /// Turn id.
     pub turn_id: String,
+    /// Opaque identifier supplied by the caller when starting this turn, if any.
+    pub client_turn_id: Option<String>,
     /// Causal root recorded for this turn. Older projected turns may not have one.
     pub root_turn_id: Option<String>,
     /// Projected app-server item snapshots associated with this turn, according to `items_view`.

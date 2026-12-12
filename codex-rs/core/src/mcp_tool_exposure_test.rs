@@ -1,3 +1,4 @@
+use codex_mcp::McpServerKey;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ fn make_mcp_tool(
     connector_name: Option<&str>,
 ) -> ToolInfo {
     ToolInfo {
-        server_name: server_name.to_string(),
+        server_key: McpServerKey::unscoped(server_name),
         supports_parallel_tool_calls: false,
         server_origin: None,
         callable_name: callable_name.to_string(),
@@ -177,6 +178,12 @@ async fn agent_plugin_budget_hides_only_overflow_agent_tools() {
         /*connector_name*/ None,
     );
     tools.push(legacy_tool.clone());
+    for tool in &mut tools {
+        tool.server_key = McpServerKey::in_environment(
+            codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
+            tool.server_name(),
+        );
+    }
 
     let runtimes = runtimes_by_name_with_catalog(
         &tools, &config, /*apps_enabled*/ false, &catalog, /*search_tool_enabled*/ false,
@@ -379,6 +386,43 @@ async fn excludes_tools_hidden_from_model_exposure() {
     assert_eq!(
         runtimes,
         expected_runtimes(&[visible_tool, visible_app_tool], ToolExposure::Direct)
+    );
+}
+
+#[tokio::test]
+async fn native_search_choice_only_hides_web_run_from_host_owned_apps() {
+    let mut config = test_config().await;
+    config.use_search_mcp = Some(false);
+    let tool = make_mcp_tool(
+        CODEX_APPS_MCP_SERVER_NAME,
+        "search_service.web_run",
+        "mcp__codex_apps__search",
+        "_service_web_run",
+        Some("connector_openai_search_service"),
+        Some("Search"),
+    );
+    let server_config = codex_mcp::hosted_plugin_runtime_mcp_server_config(
+        "https://chatgpt.com/backend-api",
+        /*apps_mcp_product_sku*/ None,
+        Some("test"),
+    );
+    let mut configured = ResolvedMcpCatalog::builder();
+    configured.register(McpServerRegistration::from_config(
+        CODEX_APPS_MCP_SERVER_NAME.to_string(),
+        server_config.clone(),
+    ));
+    let mut hosted = ResolvedMcpCatalog::builder();
+    hosted.register(McpServerRegistration::from_compatibility(
+        CODEX_APPS_MCP_SERVER_NAME.to_string(),
+        "test",
+        server_config,
+    ));
+
+    assert_eq!(
+        [configured.build(), hosted.build()].map(|catalog| {
+            filter_codex_apps_mcp_tools(std::slice::from_ref(&tool), &config, &catalog).count()
+        }),
+        [1, 0],
     );
 }
 

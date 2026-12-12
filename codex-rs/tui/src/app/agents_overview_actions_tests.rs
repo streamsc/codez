@@ -1,10 +1,10 @@
 use super::*;
 use crate::app::agents_overview_discovery::list_pinned_threads;
-use crate::app::tests::test_thread_session;
 use crate::app_event::AgentsOverviewAction;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadLoadedListParams;
+use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_model_provider_info::ModelProviderInfo;
@@ -16,24 +16,51 @@ use pretty_assertions::assert_eq;
 #[tokio::test]
 async fn pin_action_updates_shared_section_state() -> Result<()> {
     let mut app = make_test_app().await;
+    crate::app::test_support::use_modal_agents_overview(&mut app);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = AppEventSender::new(tx);
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
+    attach_thread(&mut app, thread_id);
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.backend_registry.connect(&app_server);
+    app.open_agents_overview(&app_server);
+    finish_overview_refresh(&mut app, &app_server, &mut rx).await;
 
+    let status_changed = |status| {
+        ServerNotification::ThreadStatusChanged(ThreadStatusChangedNotification {
+            thread_id: thread_id.to_string(),
+            status,
+        })
+    };
     for pinned in [true, false] {
+        app.refresh_agents_overview_threads(&app_server);
+        app.track_agents_overview_notification(&status_changed(ThreadStatus::Active {
+            active_flags: Vec::new(),
+        }));
+        assert!(
+            app.threads
+                .overview
+                .refresh_notifications
+                .contains_key(&thread_id)
+        );
         Box::pin(app.handle_event(
             &mut tui,
             &mut app_server,
             AppEvent::ToggleAgentsOverviewPin { thread_id, pinned },
         ))
         .await?;
-        let pending = app
+        let (pending, _) = app
             .agents_overview
             .pending_pin_change
             .expect("pin request started");
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        assert!(
+            app.chat_widget
+                .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
+                .is_none()
+        );
         let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let event = rx.recv().await.expect("pin request completes");
@@ -45,13 +72,20 @@ async fn pin_action_updates_shared_section_state() -> Result<()> {
             }
         })
         .await?;
-        app.agents_overview
-            .refresh_notifications
-            .insert(thread_id, Vec::new());
         Box::pin(app.handle_event(&mut tui, &mut app_server, completed)).await?;
         assert_eq!(app.agents_overview.pending_pin_change, None);
-        assert!(app.agents_overview.refresh_notifications.is_empty());
-        let threads = list_pinned_threads(&app_server.request_handle())
+        assert_eq!(app.agents_overview.active_refresh, None);
+        app.track_agents_overview_notification(&status_changed(ThreadStatus::Idle));
+        app.open_agents_overview(&app_server);
+        finish_overview_refresh(&mut app, &app_server, &mut rx).await;
+        assert_eq!(
+            app.threads.overview.threads[&thread_id]
+                .as_ref()
+                .unwrap()
+                .status,
+            ThreadStatus::Idle
+        );
+        let threads = list_pinned_threads(&app_server.request_handle(), /*archived*/ false)
             .await
             .map_err(color_eyre::eyre::Report::msg)?
             .expect("embedded app server supports shared thread sections");
@@ -110,11 +144,10 @@ async fn cloud_archive_preserves_attached_child_and_other_tasks() -> Result<()> 
             )),
         ),
     ]);
-    app.agents_overview.threads = threads.clone();
+    app.threads.overview.threads = threads.clone();
     app.primary_thread_id = Some(child);
-    app.active_thread_id = Some(child);
-    app.chat_widget
-        .handle_thread_session(test_thread_session(child, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(child));
+    app.configure_test_thread(child);
     app.chat_widget
         .apply_external_edit("Keep child draft".into());
     let draft = app.chat_widget.capture_thread_input_state();
@@ -164,7 +197,7 @@ async fn cloud_archive_preserves_attached_child_and_other_tasks() -> Result<()> 
     result?;
     let mut expected = threads;
     expected.remove(&parent);
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
     assert_eq!(
         (
             app.primary_thread_id,
@@ -182,11 +215,49 @@ async fn cloud_archive_preserves_attached_child_and_other_tasks() -> Result<()> 
 }
 
 #[tokio::test]
+async fn pin_completion_cancels_the_originating_backends_stale_refresh() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let backend_id = BackendId::new();
+    let thread_id = ThreadId::new();
+    app.backend_registry.observe(backend_id, thread_id);
+    app.agents_overview
+        .pins_by_backend
+        .insert(backend_id, Some(Vec::new()));
+    let pin_request = Uuid::new_v4();
+    app.agents_overview.pending_pin_change = Some((pin_request, backend_id));
+    let stale_refresh = Uuid::new_v4();
+    app.agents_overview.active_refresh = Some((stale_refresh, backend_id));
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::AgentsOverviewPinToggled {
+            backend_id,
+            request_id: pin_request,
+            thread_id,
+            pinned: true,
+            result: Ok(()),
+        },
+    ))
+    .await?;
+
+    assert_eq!(app.agents_overview.active_refresh, None);
+    assert_eq!(
+        app.agents_overview.pins_by_backend[&backend_id],
+        Some(vec![thread_id])
+    );
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_confirmation_number_keys_act_immediately() {
     for key in ['1', '2'] {
         let (mut app, mut rx, _op_rx) = crate::app::tests::make_test_app_with_channels().await;
         let id = ThreadId::new();
-        app.agents_overview.threads.insert(
+        app.threads.overview.threads.insert(
             id,
             Some(overview_thread(
                 id,
@@ -293,6 +364,7 @@ async fn archiving_selects_the_next_displayed_task() -> Result<()> {
             for filtered in [false, true] {
                 let (mut app, mut rx, _op_rx) =
                     crate::app::tests::make_test_app_with_channels().await;
+                crate::app::test_support::use_modal_agents_overview(&mut app);
                 let mut app_server =
                     crate::start_embedded_app_server_for_picker(&app.config).await?;
                 let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -336,10 +408,13 @@ async fn archiving_selects_the_next_displayed_task() -> Result<()> {
                         &title,
                         ThreadStatus::Idle,
                     );
-                    thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs();
+                    thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs().into();
                     thread.model = Some(format!("model-{index}"));
                     thread.updated_at = index as i64;
-                    app.agents_overview.threads.insert(id, Some(thread.clone()));
+                    app.threads
+                        .overview
+                        .threads
+                        .insert(id, Some(thread.clone()));
                     threads.push(thread);
                     ids.push(id);
                 }
@@ -444,6 +519,92 @@ async fn archiving_selects_the_next_displayed_task() -> Result<()> {
 }
 
 #[tokio::test]
+async fn archiving_keeps_another_backends_page_in_flight() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.backend_registry.connect(&app_server);
+    let rollout_id = app_test_support::create_fake_rollout(
+        &app.config.codex_home,
+        "2025-01-01T12-00-00",
+        "2025-01-01T12:00:00Z",
+        "Local task",
+        Some(&app.config.model_provider_id),
+        /*git_info*/ None,
+    )
+    .map_err(color_eyre::eyre::Report::msg)?;
+    let thread_id = ThreadId::from_string(&rollout_id)?;
+    app.backend_registry
+        .observe(app_server.backend_id(), thread_id);
+    let foreign = crate::backend_id::BackendId::new();
+    let foreign_thread = ThreadId::new();
+    app.backend_registry.observe(foreign, foreign_thread);
+    let foreign_request = Uuid::new_v4();
+    app.agents_overview.active_refresh = Some((foreign_request, foreign));
+    app.agents_overview.refresh_show_more = true;
+    for id in [thread_id, foreign_thread] {
+        app.track_agents_overview_notification(&ServerNotification::ThreadStarted(
+            codex_app_server_protocol::ThreadStartedNotification {
+                thread: overview_thread(
+                    id,
+                    /*parent_thread_id*/ None,
+                    "Task",
+                    ThreadStatus::Idle,
+                ),
+            },
+        ));
+    }
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+
+    Box::pin(app.run_agents_overview_action(
+        &mut tui,
+        &mut app_server,
+        thread_id,
+        AgentsOverviewAction::Archive,
+    ))
+    .await?;
+
+    let overview = &app.agents_overview;
+    assert!(app.threads.overview.removed_threads.contains(&thread_id));
+    assert_eq!(overview.active_refresh, Some((foreign_request, foreign)));
+    assert!(overview.refresh_show_more);
+    assert!(
+        !app.threads
+            .overview
+            .refresh_notifications
+            .contains_key(&thread_id)
+    );
+    assert!(
+        app.threads
+            .overview
+            .refresh_notifications
+            .contains_key(&foreign_thread)
+    );
+    assert!(
+        overview
+            .pending_refresh_backends
+            .contains(&app_server.backend_id())
+    );
+    app.apply_agents_overview_thread_refresh(
+        &app_server,
+        foreign_request,
+        Ok(crate::app_event::AgentsOverviewThreadRefresh {
+            cleared_unread: Vec::new(),
+            threads: HashMap::new(),
+            last_messages: HashMap::new(),
+            recent_seed_complete: true,
+            discovery: None,
+            pinned_thread_ids: None,
+        }),
+    );
+    assert!(app.threads.overview.removed_threads.contains(&thread_id));
+    assert!(!app.threads.overview.threads.contains_key(&thread_id));
+    assert!(app.threads.overview.threads.contains_key(&foreign_thread));
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn external_removals_preserve_adjacent_selection() {
     for grouping in [
         AgentsOverviewGrouping::Project,
@@ -464,13 +625,13 @@ async fn external_removals_preserve_adjacent_selection() {
                         if index == 1 { "Other" } else { "Task" },
                         ThreadStatus::Idle,
                     );
-                    thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs();
+                    thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs().into();
                     thread.model = Some(format!("model-{index}"));
                     thread.updated_at = index as i64;
                     thread
                 })
                 .collect::<Vec<_>>();
-            app.agents_overview.threads = ids
+            app.threads.overview.threads = ids
                 .into_iter()
                 .zip(threads.iter().cloned().map(Some))
                 .collect();
@@ -557,14 +718,14 @@ async fn hiding_tasks_keeps_selection_adjacent_in_display_order() -> Result<()> 
                 ThreadStatus::Idle,
             );
             thread.name = Some(format!("{} {index}", thread.preview));
-            thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs();
+            thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs().into();
             thread.model = Some(format!("model-{index}"));
             thread.updated_at = index as i64;
             thread
         })
         .collect::<Vec<_>>();
     app.primary_thread_id = Some(ThreadId::from_u128(/*value*/ 1));
-    app.agents_overview.threads = threads
+    app.threads.overview.threads = threads
         .iter()
         .map(|thread| {
             (
@@ -582,7 +743,7 @@ async fn hiding_tasks_keeps_selection_adjacent_in_display_order() -> Result<()> 
         AgentsOverviewGrouping::Model,
     ] {
         for filtered in [false, true] {
-            app.agents_overview.hidden_threads.clear();
+            app.threads.overview.hidden_threads.clear();
             app.agents_overview.view_state.lock().unwrap().grouping = grouping;
             let mut keymap = TuiKeymap::default();
             let hide_key = if filtered {
@@ -695,7 +856,7 @@ async fn hiding_rename_target_does_not_transfer_draft_to_neighbor() -> Result<()
         })
         .collect::<Vec<_>>();
     let target = ThreadId::from_string(&threads[0].id)?;
-    app.agents_overview.threads = threads
+    app.threads.overview.threads = threads
         .iter()
         .map(|thread| {
             (
@@ -745,7 +906,10 @@ async fn hidden_task_stays_hidden_through_activity_and_seed_until_explicit_resum
         "Hidden task",
         ThreadStatus::Idle,
     );
-    app.agents_overview.threads.insert(id, Some(thread.clone()));
+    app.threads
+        .overview
+        .threads
+        .insert(id, Some(thread.clone()));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let view = app.agents_overview_view(vec![thread.clone()], Some(id));
     app.chat_widget.show_bottom_pane_view(Box::new(view));
@@ -774,8 +938,8 @@ async fn hidden_task_stays_hidden_through_activity_and_seed_until_explicit_resum
         },
     ));
     let request_id = Uuid::new_v4();
-    app.agents_overview.initialized = false;
-    app.agents_overview.request_id = Some(request_id);
+    app.agents_overview.initialized.clear();
+    app.agents_overview.active_refresh = Some((request_id, app_server.backend_id()));
     app.apply_agents_overview_thread_refresh(
         &app_server,
         request_id,
@@ -862,6 +1026,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         };
         let (mut app, mut rx, _op_rx) =
             Box::pin(crate::app::tests::make_test_app_with_channels()).await;
+        crate::app::test_support::use_modal_agents_overview(&mut app);
         let (release, gate) = tokio::sync::oneshot::channel();
         let (server, _completions) = start_streaming_sse_server(vec![vec![
             StreamingSseChunk {
@@ -938,7 +1103,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
                 )
                 .await
                 .expect("persist spawn edge");
-            app.agents_overview.threads.insert(
+            app.threads.overview.threads.insert(
                 child,
                 Some(overview_thread(
                     child,
@@ -960,7 +1125,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         .await?;
         app.enqueue_primary_thread_session(resumed.session, resumed.turns)
             .await?;
-        app.agents_overview.threads.insert(
+        app.threads.overview.threads.insert(
             id,
             Some(overview_thread(
                 id,
@@ -977,6 +1142,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         };
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.pause_events();
+        app.backend_registry.connect(&app_server);
         app.open_agents_overview(&app_server);
         if action == AgentsOverviewAction::Archive {
             let rollout = app_server
@@ -1042,7 +1208,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             (child, Some(background)),
             (grandchild, Some(child)),
         ] {
-            app.agents_overview.threads.insert(
+            app.threads.overview.threads.insert(
                 target,
                 Some(overview_thread(
                     target,
@@ -1054,8 +1220,8 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         }
         // Cached details and approval state are invalidated as a group after success.
         let request_id = Uuid::new_v4();
-        app.agents_overview.request_id = Some(request_id);
-        let stale_threads = app.agents_overview.threads.clone();
+        app.agents_overview.active_refresh = Some((request_id, app_server.backend_id()));
+        let stale_threads = app.threads.overview.threads.clone();
         Box::pin(app.run_agents_overview_action(&mut tui, &mut app_server, background, action))
             .await?;
         app.apply_agents_overview_thread_refresh(
@@ -1079,7 +1245,8 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         );
         assert_eq!(app.agents_overview.visible_thread_ids, vec![id]);
         assert_eq!(
-            app.agents_overview
+            app.threads
+                .overview
                 .threads
                 .keys()
                 .copied()
@@ -1157,11 +1324,13 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             .expect("confirmation requests lifecycle action");
         if attach_child {
             // Removal must not depend on the overview having the primary or its ancestors cached.
-            app.agents_overview.threads.remove(&primary);
+            app.threads.overview.threads.remove(&primary);
         }
         crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, primary);
         // Canceling pagination must allow automatic refill to finish after removing the last task.
-        app.agents_overview.initialized = true;
+        app.agents_overview
+            .initialized
+            .insert(app_server.backend_id());
         app.agents_overview.view_state.lock().unwrap().loading = true;
         // An invalidated refresh can already be queued when the lifecycle action
         // aborts its task. It must not satisfy the wait for the replacement refresh.
@@ -1178,7 +1347,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
                 }),
             });
         Box::pin(app.handle_event(&mut tui, &mut app_server, confirmed)).await?;
-        if app.agents_overview.request_id.is_some() {
+        if app.agents_overview.active_refresh.is_some() {
             finish_overview_refresh(&mut app, &app_server, &mut rx).await;
         }
         assert!(!app.agents_overview.view_state.lock().unwrap().loading);
