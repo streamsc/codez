@@ -159,7 +159,7 @@ pub(super) fn bare_file_ranges<'a>(
             ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '|' | '>' | '"' | '\'')
         });
     text.split_whitespace().filter_map(move |token| {
-        if !at_boundary && text.substr_range(token)?.start == 0 {
+        if !at_boundary && token.as_ptr() == text.as_ptr() {
             return None;
         }
         let token =
@@ -196,7 +196,9 @@ pub(super) fn bare_file_ranges<'a>(
         {
             return None;
         }
-        Some((text.substr_range(candidate)?, link))
+        let start = candidate.as_ptr().addr() - text.as_ptr().addr();
+        let end = start + candidate.len();
+        Some((std::range::Range { start, end }, link))
     })
 }
 

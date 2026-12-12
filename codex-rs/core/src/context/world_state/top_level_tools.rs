@@ -501,7 +501,7 @@ impl TopLevelToolsState {
 pub(crate) struct IncrementalToolsUpdate<'a>(pub(crate) Cow<'a, str>);
 
 impl IncrementalToolsUpdate<'_> {
-    pub(crate) const KIND: &str = "tools.incremental_update";
+    pub(crate) const KIND: &'static str = "tools.incremental_update";
 }
 
 impl ContextualUserFragment for IncrementalToolsUpdate<'_> {
