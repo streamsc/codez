@@ -91,6 +91,7 @@ pub(crate) fn normalize_snapshot_paths(text: impl Into<String>) -> String {
 /// Normalize command-center fixture paths without moving fixed pane separators.
 /// Pad after each complete pane so group counts and destination hints keep their spacing.
 pub(crate) fn normalize_agent_center_snapshot(text: impl AsRef<str>) -> String {
+    let version = format!("Codez (v{})", crate::version::CODEX_CLI_VERSION);
     text.as_ref()
         .split('\n')
         .map(|line| {
@@ -101,7 +102,7 @@ pub(crate) fn normalize_agent_center_snapshot(text: impl AsRef<str>) -> String {
             let normalized = content
                 .split('│')
                 .map(|pane| {
-                    let mut normalized = pane.to_owned();
+                    let mut normalized = pane.replace(&version, "Codez (v0.0.0)");
                     for unix_path in ["/tmp/second-project", "/tmp/project", "/project"] {
                         // test_path_buf uses this drive for all absolute Windows fixtures.
                         let windows_path = format!("C:{}", unix_path.replace('/', "\\"));
@@ -112,7 +113,7 @@ pub(crate) fn normalize_agent_center_snapshot(text: impl AsRef<str>) -> String {
                     if normalized.trim() == r"C:\" || normalized.trim() == "C:/" {
                         normalized = normalized.replace(normalized.trim(), "/");
                     }
-                    // Only ASCII path bytes change, so this is also the removed cell width.
+                    // Only ASCII bytes change, so this is also the removed cell width.
                     let padding = pane.len().saturating_sub(normalized.len());
                     normalized.push_str(&" ".repeat(padding));
                     normalized

@@ -175,6 +175,7 @@ fn token_info_for(model_slug: &str, config: &Config, usage: &TokenUsage) -> Toke
 }
 
 fn render_lines(lines: &[Line<'static>]) -> Vec<String> {
+    let version = format!("Codez (v{})", crate::version::CODEX_CLI_VERSION);
     lines
         .iter()
         .map(|line| {
@@ -182,6 +183,7 @@ fn render_lines(lines: &[Line<'static>]) -> Vec<String> {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
+                .replace(&version, "Codez (v0.0.0)")
         })
         .collect()
 }
